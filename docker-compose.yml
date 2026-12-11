@@ -1,0 +1,24 @@
+# Local development services. Day 1: the database only.
+# The API runs on the host (`uv run uvicorn ...`) so it reloads on every edit.
+name: turf-voice-agent
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: turf
+      # Local-only default. The port below is not reachable from your network.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-turf}
+      POSTGRES_DB: turf
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U turf -d turf"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
