@@ -2,21 +2,32 @@
 
 import asyncio
 from logging.config import fileConfig
+from typing import Literal
 
 from alembic import context
+from alembic.autogenerate.api import AutogenContext
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import Connection, pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import settings
 from app.core.db import Base
+from app.db import models  # noqa: F401  (registers every table on Base.metadata)
 
 if context.config.config_file_name is not None:
     fileConfig(context.config.config_file_name)
 
-# Autogenerate compares the database with this. Day 2 must import the model
-# modules here, otherwise Alembic cannot see their tables.
+# Autogenerate compares the database with this.
 target_metadata = Base.metadata
 database_url = settings.app_database_url.get_secret_value()
+
+
+def render_item(type_: str, obj: object, autogen_context: AutogenContext) -> str | Literal[False]:
+    """Write pgvector columns with their import; autogenerate forgets it otherwise."""
+    if type_ == "type" and isinstance(obj, Vector):
+        autogen_context.imports.add("from pgvector.sqlalchemy import Vector")
+        return f"Vector({obj.dim})"
+    return False  # anything else: render it the normal way
 
 
 def run_migrations_offline() -> None:
@@ -32,7 +43,9 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection, target_metadata=target_metadata, render_item=render_item
+    )
     with context.begin_transaction():
         context.run_migrations()
 

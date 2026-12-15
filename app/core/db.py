@@ -1,8 +1,10 @@
 """Async engine (it owns the connection pool), session dependency and model base."""
 
 from collections.abc import AsyncIterator
+from datetime import datetime
+from typing import ClassVar
 
-from sqlalchemy import MetaData
+from sqlalchemy import DateTime, MetaData
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -19,10 +21,13 @@ SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
 class Base(DeclarativeBase):
+    # Every datetime column keeps its timezone. Slot times are compared across
+    # servers, so a naive timestamp would be a bug waiting to happen.
+    type_annotation_map: ClassVar = {datetime: DateTime(timezone=True)}
     # Predictable constraint names, so later migrations can refer to them.
     metadata = MetaData(
         naming_convention={
-            "ix": "ix_%(column_0_N_label)s",
+            "ix": "ix_%(table_name)s_%(column_0_N_name)s",
             "uq": "uq_%(table_name)s_%(column_0_N_name)s",
             "ck": "ck_%(table_name)s_%(constraint_name)s",
             "fk": "fk_%(table_name)s_%(column_0_N_name)s_%(referred_table_name)s",
