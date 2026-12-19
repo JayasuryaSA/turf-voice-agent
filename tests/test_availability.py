@@ -6,7 +6,7 @@ and ground time-exclusivity (football 7pm blocks cricket 7pm).
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,14 +38,19 @@ def run_and_roll_back(scenario: Callable[[AsyncSession], Awaitable[None]]) -> No
     asyncio.run(main())
 
 
-async def seed_ground(session: AsyncSession, *, cricket_max_parallel: int = 1) -> dict[str, object]:
+async def seed_ground(
+    session: AsyncSession,
+    *,
+    cricket_max_parallel: int = 1,
+    open_hours: dict[str, str] | None = None,
+) -> dict[str, object]:
     """A ground that offers football and cricket (ground => time-exclusive across sports)."""
     slug = f"g-{uuid4().hex[:8]}"
     facility = Facility(
         slug=slug,
         name="Ground",
         kind=FacilityKind.GROUND,
-        open_hours=OPEN_HOURS,
+        open_hours=open_hours or OPEN_HOURS,
         price_per_slot_paise=100_00,
     )
     football = Sport(slug=f"football-{slug}", name="Football")
@@ -263,5 +268,27 @@ def test_active_hold_blocks_window() -> None:
         )
 
         assert WINDOW_STARTS[1] not in [o.start_at for o in offers]
+
+    run_and_roll_back(scenario)
+
+
+def test_full_day_generates_twenty_four_windows() -> None:
+    async def scenario(session: AsyncSession) -> None:
+        ctx = await seed_ground(session, open_hours={"mon": "00:00-24:00"})
+        facility: Facility = ctx["facility"]  # type: ignore[assignment]
+        football: Sport = ctx["football"]  # type: ignore[assignment]
+
+        offers = await list_available(
+            session,
+            facility_id=facility.id,
+            sport_slug=football.slug,
+            day=DAY,
+            now=datetime(2029, 1, 1, tzinfo=UTC),
+        )
+
+        assert len(offers) == 24
+        assert offers[0].start_at == datetime(2030, 1, 7, 0, 0, tzinfo=LOCAL_TZ)
+        assert offers[-1].start_at == datetime(2030, 1, 7, 23, 0, tzinfo=LOCAL_TZ)
+        assert offers[-1].end_at == datetime(2030, 1, 8, 0, 0, tzinfo=LOCAL_TZ)
 
     run_and_roll_back(scenario)

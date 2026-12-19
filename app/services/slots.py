@@ -29,10 +29,18 @@ class SlotOffer:
     price_per_slot_paise: int
 
 
-def _parse_hhmm(value: str) -> time:
+def _parse_hhmm(value: str, *, allow_24: bool = False) -> time:
+    """Parse an HH:00 boundary. `24:00` is allowed only as a closing time."""
     try:
         hour_s, minute_s = value.split(":", 1)
-        return time(hour=int(hour_s), minute=int(minute_s))
+        hour, minute = int(hour_s), int(minute_s)
+        if minute != 0:
+            raise ValueError("slots must start and end on the hour")
+        if hour == 24 and allow_24:
+            return time(hour=0, minute=0)
+        if not 0 <= hour <= 23:
+            raise ValueError("hour out of range")
+        return time(hour=hour, minute=minute)
     except Exception as exc:  # noqa: BLE001 - bad data becomes a clear error
         raise AppError(500, f"Invalid open_hours time {value!r}", "invalid_open_hours") from exc
 
@@ -48,9 +56,11 @@ def _windows_for_day(open_hours: dict[str, str], day: date) -> list[tuple[dateti
         raise AppError(500, f"Invalid open_hours window {window!r}", "invalid_open_hours") from exc
 
     start_t = _parse_hhmm(start_s)
-    end_t = _parse_hhmm(end_s)
+    end_t = _parse_hhmm(end_s, allow_24=True)
+    # "24:00" means midnight at the end of the day, not 00:00 on the same day.
+    end_day = day + timedelta(days=1) if end_s == "24:00" else day
     start_dt = datetime.combine(day, start_t, tzinfo=LOCAL_TZ)
-    end_dt = datetime.combine(day, end_t, tzinfo=LOCAL_TZ)
+    end_dt = datetime.combine(end_day, end_t, tzinfo=LOCAL_TZ)
     if end_dt <= start_dt:
         raise AppError(500, f"Open hours end must be after start: {window!r}", "invalid_open_hours")
 
