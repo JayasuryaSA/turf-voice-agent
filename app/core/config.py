@@ -20,5 +20,12 @@ class Settings(BaseSettings):
     # SecretStr keeps the password out of logs and tracebacks.
     app_database_url: SecretStr
 
+    # Day 3: single-admin auth. No defaults — missing values must fail fast at startup.
+    admin_email: str
+    # bcrypt hash of the admin password (never the password itself).
+    admin_password_hash: SecretStr
+    # HS256 signing key for admin JWTs. Use a long random string.
+    app_jwt_secret: SecretStr
+
 
 settings = Settings()

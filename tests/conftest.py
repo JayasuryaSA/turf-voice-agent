@@ -1,0 +1,22 @@
+﻿"""Test defaults. Runs before test modules are collected.
+
+Sets required env vars that app.core.config reads at import time, without
+overriding any real values already present in the environment.
+"""
+
+import os
+
+from passlib.context import CryptContext
+
+# Test-only credentials (never real). Hash is generated at import time so tests
+# don't depend on a hand-crafted string.
+TEST_ADMIN_EMAIL = "admin@example.com"
+TEST_ADMIN_PASSWORD = "test-password"
+TEST_ADMIN_PASSWORD_HASH = CryptContext(schemes=["bcrypt"], deprecated="auto").hash(
+    TEST_ADMIN_PASSWORD
+)
+
+os.environ.setdefault("APP_DATABASE_URL", "postgresql+asyncpg://turf:turf@127.0.0.1:5432/turf")
+os.environ.setdefault("ADMIN_EMAIL", TEST_ADMIN_EMAIL)
+os.environ.setdefault("ADMIN_PASSWORD_HASH", TEST_ADMIN_PASSWORD_HASH)
+os.environ.setdefault("APP_JWT_SECRET", "test-jwt-secret-not-for-prod")

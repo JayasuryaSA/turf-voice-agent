@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.auth import router as auth_router
 from app.core.config import settings
 from app.core.db import engine, get_session
 from app.core.errors import AppError
@@ -30,6 +31,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
 
 app = FastAPI(title="Turf Booking Voice Agent", lifespan=lifespan)
 app.add_middleware(RequestIdMiddleware)
+app.include_router(auth_router)
 
 
 @app.exception_handler(AppError)
