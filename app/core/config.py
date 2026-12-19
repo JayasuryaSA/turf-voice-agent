@@ -27,5 +27,9 @@ class Settings(BaseSettings):
     # HS256 signing key for admin JWTs. Use a long random string.
     app_jwt_secret: SecretStr
 
+    # Day 5 follow-up: shared secret for the LiveKit worker's HTTP tool calls.
+    # Not a user credential — no default, so a missing key fails at startup.
+    agent_api_key: SecretStr
+
 
 settings = Settings()

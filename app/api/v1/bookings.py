@@ -1,4 +1,8 @@
-"""Public booking endpoints: the HTTP surface the voice agent will call."""
+"""Agent-facing booking endpoints: the HTTP surface the voice worker calls.
+
+All routes require the `X-Agent-Key` header. The catalogue and availability
+routers stay open — they expose only read-only, non-personal data.
+"""
 
 from typing import Annotated
 from uuid import UUID
@@ -7,6 +11,7 @@ from fastapi import APIRouter, Depends, Header, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
+from app.core.security import require_agent
 from app.db.models import Booking, RefundRequest
 from app.schemas.booking import BookingOut, CancelRequest, HoldRequest
 from app.schemas.refund import RefundOut
@@ -17,7 +22,11 @@ router = APIRouter(prefix="/bookings", tags=["bookings"])
 
 
 @router.post(
-    "", response_model=BookingOut, status_code=status.HTTP_201_CREATED, summary="Hold a slot"
+    "",
+    response_model=BookingOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Hold a slot",
+    dependencies=[Depends(require_agent)],
 )
 async def create_hold(
     payload: HoldRequest,
@@ -39,7 +48,12 @@ async def create_hold(
     )
 
 
-@router.get("/{booking_id}", response_model=BookingOut, summary="Get booking status")
+@router.get(
+    "/{booking_id}",
+    response_model=BookingOut,
+    summary="Get booking status",
+    dependencies=[Depends(require_agent)],
+)
 async def booking_status(
     booking_id: UUID, session: Annotated[AsyncSession, Depends(get_session)]
 ) -> Booking:
@@ -51,6 +65,7 @@ async def booking_status(
     response_model=RefundOut,
     status_code=status.HTTP_201_CREATED,
     summary="Request cancellation (no money moves)",
+    dependencies=[Depends(require_agent)],
 )
 async def cancel_request(
     booking_id: UUID,

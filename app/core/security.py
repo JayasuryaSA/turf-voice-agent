@@ -6,10 +6,11 @@ No users table — this is a single-admin demo. Credentials come from env.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from secrets import compare_digest
 from typing import Annotated, Any
 
 from fastapi import Depends
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -21,6 +22,8 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 8 * 60  # a workday; single-admin demo
 
 _password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 _bearer = HTTPBearer(auto_error=False)
+# auto_error=False: a missing key becomes our own 401 with a consistent error body.
+_agent_key_header = APIKeyHeader(name="X-Agent-Key", auto_error=False)
 
 
 def verify_password(plain_password: str, password_hash: str) -> bool:
@@ -60,3 +63,13 @@ async def require_admin(
     if not isinstance(subject, str) or subject != settings.admin_email:
         raise AppError(403, "Admin access required", "admin_required")
     return subject
+
+
+async def require_agent(
+    api_key: Annotated[str | None, Depends(_agent_key_header)],
+) -> None:
+    """Authenticate the voice worker's HTTP tool calls (not a human/admin user)."""
+    expected = settings.agent_api_key.get_secret_value().encode("utf-8")
+    provided = (api_key or "").encode("utf-8")
+    if not compare_digest(provided, expected):
+        raise AppError(401, "Invalid agent credentials", "invalid_agent_key")

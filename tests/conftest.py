@@ -15,8 +15,10 @@ TEST_ADMIN_PASSWORD = "test-password"
 TEST_ADMIN_PASSWORD_HASH = CryptContext(schemes=["bcrypt"], deprecated="auto").hash(
     TEST_ADMIN_PASSWORD
 )
+TEST_AGENT_KEY = "test-agent-key-not-for-prod"
 
 os.environ.setdefault("APP_DATABASE_URL", "postgresql+asyncpg://turf:turf@127.0.0.1:5432/turf")
 os.environ.setdefault("ADMIN_EMAIL", TEST_ADMIN_EMAIL)
 os.environ.setdefault("ADMIN_PASSWORD_HASH", TEST_ADMIN_PASSWORD_HASH)
 os.environ.setdefault("APP_JWT_SECRET", "test-jwt-secret-not-for-prod")
+os.environ.setdefault("AGENT_API_KEY", TEST_AGENT_KEY)

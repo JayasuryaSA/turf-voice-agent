@@ -15,11 +15,12 @@ from sqlalchemy import delete, select
 from app.core.db import SessionLocal, engine
 from app.db.models import Booking, Facility, FacilitySport, Payment, RefundRequest, Slot, Sport
 from app.main import app
-from tests.conftest import TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD
+from tests.conftest import TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD, TEST_AGENT_KEY
 
 DAY = "2030-01-07"  # a Monday, safely in the future
 START = "2030-01-07T07:00:00+05:30"
 OPEN_HOURS = {d: "06:00-09:00" for d in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")}
+AGENT_HEADERS = {"X-Agent-Key": TEST_AGENT_KEY}
 
 
 async def cleanup(*, facility_id: int, sport_id: int, link_id: int) -> None:
@@ -106,11 +107,12 @@ def test_booking_flow() -> None:
                 "caller_phone": "+919999999999",
                 "caller_name": "E2E Caller",
             }
-            # No header -> the client did not supply an idempotency key.
-            assert client.post("/bookings", json=payload).status_code == 422
+            # No idempotency key -> rejected, even with valid agent credentials.
+            missing_key = client.post("/bookings", json=payload, headers=AGENT_HEADERS)
+            assert missing_key.status_code == 422
 
             key = str(uuid4())
-            hold_headers = {"Idempotency-Key": key}
+            hold_headers = {"Idempotency-Key": key, **AGENT_HEADERS}
             hold = client.post("/bookings", json=payload, headers=hold_headers)
             assert hold.status_code == 201, hold.text
             booking = hold.json()
@@ -121,7 +123,7 @@ def test_booking_flow() -> None:
             assert replay.status_code == 201, replay.text
             assert replay.json()["id"] == booking["id"]
 
-            status = client.get(f"/bookings/{booking['id']}")
+            status = client.get(f"/bookings/{booking['id']}", headers=AGENT_HEADERS)
             assert status.status_code == 200, status.text
             assert status.json()["caller_phone"] == "+919999999999"
 
@@ -134,6 +136,7 @@ def test_booking_flow() -> None:
             cancel = client.post(
                 f"/bookings/{booking['id']}/cancel-request",
                 json={"reason": "Plans changed"},
+                headers=AGENT_HEADERS,
             )
             assert cancel.status_code == 201, cancel.text
             assert cancel.json()["status"] == "pending_admin"
