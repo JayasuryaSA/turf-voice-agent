@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
+import pytest
 from sqlalchemy import delete, func, select
 
 from app.core.db import SessionLocal, engine
@@ -201,6 +202,19 @@ def test_expire_stale_holds_releases_slot() -> None:
     asyncio.run(with_ground(scenario))
 
 
+def test_hold_expires_stale_rows_itself() -> None:
+    async def scenario(ctx: SeededGround) -> None:
+        stale = await do_hold(ctx, key="auto-expire-1", now=EARLIER)
+        fresh = await do_hold(ctx, key="auto-expire-2", now=NOW)
+        assert fresh.id != stale.id
+
+        async with SessionLocal() as session:
+            old_status = await session.scalar(select(Booking.status).where(Booking.id == stale.id))
+        assert old_status == BookingStatus.EXPIRED
+
+    asyncio.run(with_ground(scenario))
+
+
 def test_confirm_after_payment_is_idempotent() -> None:
     async def scenario(ctx: SeededGround) -> None:
         booking = await do_hold(ctx, key="pay-1")
@@ -233,6 +247,30 @@ def test_confirm_after_payment_is_idempotent() -> None:
             )
         assert status == BookingStatus.CONFIRMED
         assert deadline is None
+
+    asyncio.run(with_ground(scenario))
+
+
+def test_late_payment_cannot_confirm_expired_hold() -> None:
+    async def scenario(ctx: SeededGround) -> None:
+        booking = await do_hold(ctx, key="late-pay-1", now=EARLIER)
+        payment_id = uuid4()
+
+        async with SessionLocal() as session:
+            async with session.begin():
+                session.add(
+                    Payment(
+                        id=payment_id,
+                        booking_id=booking.id,
+                        amount_paise=PRICE,
+                        status=PaymentStatus.CAPTURED,
+                    )
+                )
+
+        async with SessionLocal() as session:
+            with pytest.raises(AppError) as caught:
+                await confirm_after_payment(session, payment_id=payment_id, now=NOW)
+        assert caught.value.code == "hold_expired"
 
     asyncio.run(with_ground(scenario))
 

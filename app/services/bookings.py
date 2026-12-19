@@ -30,6 +30,21 @@ def _require_aware(value: datetime, field: str) -> None:
         raise AppError(400, f"{field} must be timezone-aware", "naive_datetime")
 
 
+async def _expire_stale(session: AsyncSession, current: datetime) -> int:
+    """Mark unpaid bookings past their deadline as expired; return the count."""
+    result = await session.execute(
+        update(Booking)
+        .where(
+            Booking.status.in_([BookingStatus.HELD, BookingStatus.PENDING_PAYMENT]),
+            Booking.hold_expires_at.is_not(None),
+            Booking.hold_expires_at <= current,
+        )
+        .values(status=BookingStatus.EXPIRED)
+        .returning(Booking.id)
+    )
+    return len(result.all())
+
+
 async def _lock_slot(
     session: AsyncSession, *, facility_id: int, start_at: datetime, end_at: datetime
 ) -> Slot:
@@ -87,6 +102,10 @@ async def hold_slot(
     end_at = start_at + timedelta(hours=1)
 
     async with session.begin():
+        # Expire stale rows here too: availability filters them by deadline,
+        # but a late webhook would still see HELD and confirm them.
+        await _expire_stale(session, current)
+
         # A retry with the same key returns the original booking, without
         # consuming another seat.
         existing = await session.scalar(
@@ -183,24 +202,18 @@ async def expire_stale_holds(session: AsyncSession, *, now: datetime | None = No
     _require_aware(current, "now")
 
     async with session.begin():
-        result = await session.execute(
-            update(Booking)
-            .where(
-                Booking.status.in_([BookingStatus.HELD, BookingStatus.PENDING_PAYMENT]),
-                Booking.hold_expires_at.is_not(None),
-                Booking.hold_expires_at <= current,
-            )
-            .values(status=BookingStatus.EXPIRED)
-            .returning(Booking.id)
-        )
-        return len(result.all())
+        return await _expire_stale(session, current)
 
 
-async def confirm_after_payment(session: AsyncSession, *, payment_id: UUID) -> Booking:
+async def confirm_after_payment(
+    session: AsyncSession, *, payment_id: UUID, now: datetime | None = None
+) -> Booking:
     """Webhook-only path: a captured payment confirms its booking.
 
     Replaying the same payment returns the already-confirmed booking.
     """
+    current = now or datetime.now(UTC)
+    _require_aware(current, "now")
     async with session.begin():
         payment = await session.scalar(
             select(Payment).where(Payment.id == payment_id).with_for_update()
@@ -217,6 +230,8 @@ async def confirm_after_payment(session: AsyncSession, *, payment_id: UUID) -> B
             raise AppError(404, "Booking not found", "booking_not_found")
         if booking.status == BookingStatus.CONFIRMED:
             return booking
+        if booking.hold_expires_at is not None and booking.hold_expires_at <= current:
+            raise AppError(409, "Booking hold has expired", "hold_expired")
         if booking.status not in (BookingStatus.HELD, BookingStatus.PENDING_PAYMENT):
             raise AppError(409, "Booking can no longer be confirmed", "booking_not_confirmable")
         if int(payment.amount_paise) != int(booking.amount_paise):

@@ -1,4 +1,4 @@
-"""The agent-less booking flow: list -> availability -> hold -> status.
+"""The agent-less booking flow: catalogue -> availability -> hold -> cancel request.
 
 Uses the real app over HTTP (TestClient) and the real Postgres. All rows are
 deleted afterwards; unique slugs keep the test isolated.
@@ -7,13 +7,22 @@ deleted afterwards; unique slugs keep the test isolated.
 from __future__ import annotations
 
 import asyncio
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 from app.core.db import SessionLocal, engine
-from app.db.models import Booking, Facility, FacilitySport, Payment, RefundRequest, Slot, Sport
+from app.db.models import (
+    Booking,
+    BookingStatus,
+    Facility,
+    FacilitySport,
+    Payment,
+    RefundRequest,
+    Slot,
+    Sport,
+)
 from app.main import app
 from tests.conftest import TEST_ADMIN_EMAIL, TEST_ADMIN_PASSWORD, TEST_AGENT_KEY
 
@@ -37,6 +46,20 @@ async def cleanup(*, facility_id: int, sport_id: int, link_id: int) -> None:
             await session.execute(delete(Sport).where(Sport.id == sport_id))
             await session.execute(delete(Facility).where(Facility.id == facility_id))
     await engine.dispose()
+
+
+async def mark_confirmed(booking_id: str) -> None:
+    """Stand-in for the Day 6 webhook, which confirms only after payment."""
+    await engine.dispose()  # pooled connections belong to the TestClient's event loop
+    try:
+        async with SessionLocal() as session:
+            async with session.begin():
+                booking = await session.get(Booking, UUID(booking_id))
+                assert booking is not None
+                booking.status = BookingStatus.CONFIRMED
+                booking.hold_expires_at = None
+    finally:
+        await engine.dispose()  # leave the pool empty for the TestClient's next request
 
 
 def test_booking_flow() -> None:
@@ -72,6 +95,16 @@ def test_booking_flow() -> None:
             )
             assert created.status_code == 201, created.text
             facility_id = created.json()["id"]
+
+            # An explicit null means "unchanged", not "clear a NOT NULL column".
+            null_patch = client.patch(
+                f"/admin/facilities/{facility_id}",
+                json={"name": "E2E Ground Renamed", "price_per_slot_paise": None},
+                headers=auth,
+            )
+            assert null_patch.status_code == 200, null_patch.text
+            assert null_patch.json()["name"] == "E2E Ground Renamed"
+            assert null_patch.json()["price_per_slot_paise"] == 100_000
 
             created_sport = client.post(
                 "/admin/sports",
@@ -126,6 +159,17 @@ def test_booking_flow() -> None:
             status = client.get(f"/bookings/{booking['id']}", headers=AGENT_HEADERS)
             assert status.status_code == 200, status.text
             assert status.json()["caller_phone"] == "+919999999999"
+
+            # A held booking has no captured payment to refund.
+            early_cancel = client.post(
+                f"/bookings/{booking['id']}/cancel-request",
+                json={"reason": "Plans changed"},
+                headers=AGENT_HEADERS,
+            )
+            assert early_cancel.status_code == 409, early_cancel.text
+            assert early_cancel.json()["code"] == "booking_not_confirmed"
+
+            asyncio.run(mark_confirmed(booking["id"]))
 
             admin_list = client.get(
                 "/admin/bookings", params={"date": DAY, "facility_id": facility_id}, headers=auth

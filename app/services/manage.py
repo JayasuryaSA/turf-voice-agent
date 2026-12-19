@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.errors import AppError
 from app.db.models import (
     Booking,
+    BookingStatus,
     EscalationRequest,
     EscalationStatus,
     FacilitySport,
@@ -98,6 +99,8 @@ async def request_cancellation(
         )
         if booking is None:
             raise AppError(404, "Booking not found", "booking_not_found")
+        if booking.status != BookingStatus.CONFIRMED:
+            raise AppError(409, "Only confirmed bookings can be cancelled", "booking_not_confirmed")
 
         existing = await session.scalar(
             select(RefundRequest).where(

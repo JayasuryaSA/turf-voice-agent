@@ -41,7 +41,8 @@ async def update_facility(
         if facility is None:
             raise AppError(404, "Facility not found", "facility_not_found")
         for key, value in payload.model_dump(exclude_unset=True).items():
-            setattr(facility, key, value)
+            if value is not None:  # null means "leave as is", not "clear a NOT NULL column"
+                setattr(facility, key, value)
         await session.flush()
     return facility
 
