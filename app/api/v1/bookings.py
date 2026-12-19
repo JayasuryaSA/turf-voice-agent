@@ -1,0 +1,60 @@
+"""Public booking endpoints: the HTTP surface the voice agent will call."""
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.db import get_session
+from app.db.models import Booking, RefundRequest
+from app.schemas.booking import BookingOut, CancelRequest, HoldRequest
+from app.schemas.refund import RefundOut
+from app.services.bookings import hold_slot
+from app.services.manage import get_booking, request_cancellation
+
+router = APIRouter(prefix="/bookings", tags=["bookings"])
+
+
+@router.post(
+    "", response_model=BookingOut, status_code=status.HTTP_201_CREATED, summary="Hold a slot"
+)
+async def create_hold(
+    payload: HoldRequest,
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=255)
+    ],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Booking:
+    """The caller (browser or voice tool) generates one UUID v4 per attempt and
+    sends it in the `Idempotency-Key` header. A retry with the same key gets the
+    original booking back instead of consuming a second seat."""
+    return await hold_slot(
+        session,
+        facility_sport_id=payload.facility_sport_id,
+        start_at=payload.start_at,
+        caller_phone=payload.caller_phone,
+        caller_name=payload.caller_name,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.get("/{booking_id}", response_model=BookingOut, summary="Get booking status")
+async def booking_status(
+    booking_id: UUID, session: Annotated[AsyncSession, Depends(get_session)]
+) -> Booking:
+    return await get_booking(session, booking_id)
+
+
+@router.post(
+    "/{booking_id}/cancel-request",
+    response_model=RefundOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Request cancellation (no money moves)",
+)
+async def cancel_request(
+    booking_id: UUID,
+    payload: CancelRequest,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> RefundRequest:
+    return await request_cancellation(session, booking_id=booking_id, reason=payload.reason)

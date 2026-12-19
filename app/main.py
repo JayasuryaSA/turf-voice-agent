@@ -11,7 +11,16 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.admin.bookings import router as admin_bookings_router
+from app.api.v1.admin.escalations import router as admin_escalations_router
+from app.api.v1.admin.facilities import router as admin_facilities_router
+from app.api.v1.admin.pricing import router as admin_pricing_router
+from app.api.v1.admin.refunds import router as admin_refunds_router
+from app.api.v1.admin.sports import router as admin_sports_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.bookings import router as bookings_router
+from app.api.v1.facilities import router as facilities_router
+from app.api.v1.slots import router as slots_router
 from app.core.config import settings
 from app.core.db import engine, get_session
 from app.core.errors import AppError
@@ -29,9 +38,55 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
     log.info("app.stopped")
 
 
-app = FastAPI(title="Turf Booking Voice Agent", lifespan=lifespan)
+TAGS_METADATA: list[dict[str, str]] = [
+    {"name": "admin", "description": "Single-admin login and identity (env-backed credentials)."},
+    {"name": "admin-facilities", "description": "Create, update and soft-disable facilities."},
+    {"name": "admin-sports", "description": "Create, update and soft-disable sports."},
+    {
+        "name": "admin-pricing",
+        "description": "Link sports to facilities and set parallel capacity.",
+    },
+    {
+        "name": "admin-bookings",
+        "description": "Read-only booking view, filterable by day/place/sport.",
+    },
+    {
+        "name": "admin-escalations",
+        "description": "Review and resolve human-escalation requests.",
+    },
+    {
+        "name": "admin-refunds",
+        "description": "Review refund requests (approval is a Telegram action).",
+    },
+    {
+        "name": "facilities",
+        "description": "Public catalogue of active facilities and their sports.",
+    },
+    {"name": "slots", "description": "Public one-hour availability with remaining capacity."},
+    {"name": "bookings", "description": "Public hold, status and cancellation-request endpoints."},
+]
+
+app = FastAPI(
+    title="Turf Booking Voice Agent",
+    version="0.1.0",
+    description=(
+        "Booking API for a single-location turf. The voice agent calls the public "
+        "routers over HTTP; admin routers require a JWT from POST /admin/login."
+    ),
+    openapi_tags=TAGS_METADATA,
+    lifespan=lifespan,
+)
 app.add_middleware(RequestIdMiddleware)
 app.include_router(auth_router)
+app.include_router(admin_facilities_router)
+app.include_router(admin_sports_router)
+app.include_router(admin_pricing_router)
+app.include_router(admin_bookings_router)
+app.include_router(admin_escalations_router)
+app.include_router(admin_refunds_router)
+app.include_router(facilities_router)
+app.include_router(slots_router)
+app.include_router(bookings_router)
 
 
 @app.exception_handler(AppError)
