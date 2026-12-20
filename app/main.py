@@ -20,7 +20,9 @@ from app.api.v1.admin.sports import router as admin_sports_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.bookings import router as bookings_router
 from app.api.v1.facilities import router as facilities_router
+from app.api.v1.payments import router as payments_router
 from app.api.v1.slots import router as slots_router
+from app.api.v1.webhooks.razorpay import router as razorpay_webhook_router
 from app.core.config import settings
 from app.core.db import engine, get_session
 from app.core.errors import AppError
@@ -63,7 +65,18 @@ TAGS_METADATA: list[dict[str, str]] = [
         "description": "Public catalogue of active facilities and their sports.",
     },
     {"name": "slots", "description": "Public one-hour availability with remaining capacity."},
-    {"name": "bookings", "description": "Public hold, status and cancellation-request endpoints."},
+    {
+        "name": "bookings",
+        "description": "Public hold, status and cancellation-request endpoints.",
+    },
+    {
+        "name": "payments",
+        "description": "Create Razorpay payment links for held bookings (agent key).",
+    },
+    {
+        "name": "webhooks",
+        "description": "Provider webhooks. Razorpay signature is verified on the raw body.",
+    },
 ]
 
 app = FastAPI(
@@ -87,6 +100,8 @@ app.include_router(admin_refunds_router)
 app.include_router(facilities_router)
 app.include_router(slots_router)
 app.include_router(bookings_router)
+app.include_router(payments_router)
+app.include_router(razorpay_webhook_router)
 
 
 @app.exception_handler(AppError)

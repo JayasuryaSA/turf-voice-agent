@@ -31,5 +31,11 @@ class Settings(BaseSettings):
     # Not a user credential — no default, so a missing key fails at startup.
     agent_api_key: SecretStr
 
+    # Day 6: Razorpay test-mode credentials. No defaults — fail fast when missing.
+    razorpay_key_id: SecretStr
+    razorpay_key_secret: SecretStr
+    # Verifies webhook signatures; set this to the secret configured in Razorpay.
+    razorpay_webhook_secret: SecretStr
+
 
 settings = Settings()

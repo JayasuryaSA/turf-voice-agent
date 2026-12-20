@@ -16,9 +16,15 @@ TEST_ADMIN_PASSWORD_HASH = CryptContext(schemes=["bcrypt"], deprecated="auto").h
     TEST_ADMIN_PASSWORD
 )
 TEST_AGENT_KEY = "test-agent-key-not-for-prod"
+TEST_RAZORPAY_KEY_ID = "rzp_test_key"
+TEST_RAZORPAY_KEY_SECRET = "rzp_test_secret"
+TEST_RAZORPAY_WEBHOOK_SECRET = "test-webhook-secret"
 
 os.environ.setdefault("APP_DATABASE_URL", "postgresql+asyncpg://turf:turf@127.0.0.1:5432/turf")
 os.environ.setdefault("ADMIN_EMAIL", TEST_ADMIN_EMAIL)
 os.environ.setdefault("ADMIN_PASSWORD_HASH", TEST_ADMIN_PASSWORD_HASH)
 os.environ.setdefault("APP_JWT_SECRET", "test-jwt-secret-not-for-prod")
 os.environ.setdefault("AGENT_API_KEY", TEST_AGENT_KEY)
+os.environ.setdefault("RAZORPAY_KEY_ID", TEST_RAZORPAY_KEY_ID)
+os.environ.setdefault("RAZORPAY_KEY_SECRET", TEST_RAZORPAY_KEY_SECRET)
+os.environ.setdefault("RAZORPAY_WEBHOOK_SECRET", TEST_RAZORPAY_WEBHOOK_SECRET)
