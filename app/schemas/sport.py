@@ -17,3 +17,7 @@ class SportOut(BaseModel):
     slug: str
     name: str
     is_active: bool
+
+
+class PublicSportOut(SportOut):
+    facility_sport_id: int

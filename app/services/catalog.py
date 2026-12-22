@@ -170,11 +170,19 @@ async def public_facilities(session: AsyncSession) -> list[dict[str, Any]]:
         ).all()
     )
     sport_by_id = {sport.id: sport for sport in sports}
-    by_facility: dict[int, list[Sport]] = {}
+    by_facility: dict[int, list[dict[str, Any]]] = {}
     for link in links:
         sport = sport_by_id.get(link.sport_id)
         if sport is not None:
-            by_facility.setdefault(link.facility_id, []).append(sport)
+            by_facility.setdefault(link.facility_id, []).append(
+                {
+                    "id": sport.id,
+                    "slug": sport.slug,
+                    "name": sport.name,
+                    "is_active": sport.is_active,
+                    "facility_sport_id": link.id,
+                }
+            )
 
     result: list[dict[str, Any]] = []
     for facility in facilities:
@@ -187,10 +195,7 @@ async def public_facilities(session: AsyncSession) -> list[dict[str, Any]]:
                 "open_hours": facility.open_hours,
                 "price_per_slot_paise": facility.price_per_slot_paise,
                 "is_active": facility.is_active,
-                "sports": [
-                    {"id": s.id, "slug": s.slug, "name": s.name, "is_active": s.is_active}
-                    for s in by_facility.get(facility.id, [])
-                ],
+                "sports": by_facility.get(facility.id, []),
             }
         )
     return result

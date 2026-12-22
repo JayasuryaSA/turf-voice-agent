@@ -43,5 +43,10 @@ class Settings(BaseSettings):
     # Secret token Telegram sends in X-Telegram-Bot-Api-Secret-Token.
     telegram_webhook_secret: SecretStr
 
+    # Day 8: text agent (Gemini) + where tool HTTP calls should go.
+    google_api_key: SecretStr
+    gemini_model: str = "gemini-2.5-flash"
+    app_base_url: str = "http://127.0.0.1:8000"
+
 
 settings = Settings()

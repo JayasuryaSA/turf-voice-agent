@@ -31,6 +31,18 @@ async def get_booking(session: AsyncSession, booking_id: UUID) -> Booking:
     return booking
 
 
+async def list_bookings_for_phone(session: AsyncSession, *, phone: str) -> list[Booking]:
+    return list(
+        (
+            await session.scalars(
+                select(Booking)
+                .where(Booking.caller_phone == phone)
+                .order_by(Booking.created_at.desc())
+            )
+        ).all()
+    )
+
+
 async def list_bookings(
     session: AsyncSession,
     *,

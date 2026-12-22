@@ -3,7 +3,7 @@ import re
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.db.models.facility import FacilityKind
-from app.schemas.sport import SportOut
+from app.schemas.sport import PublicSportOut
 
 _WEEKDAYS = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
 _WINDOW = re.compile(r"^(\d{1,2}):00-(\d{1,2}):00$")
@@ -61,4 +61,4 @@ class FacilityOut(BaseModel):
 
 
 class PublicFacilityOut(FacilityOut):
-    sports: list[SportOut]
+    sports: list[PublicSportOut]

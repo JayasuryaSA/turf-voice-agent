@@ -7,7 +7,7 @@ routers stay open — they expose only read-only, non-personal data.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
@@ -15,6 +15,7 @@ from app.core.security import require_agent
 from app.db.models import Booking, RefundRequest
 from app.schemas.booking import BookingOut, CancelRequest, HoldRequest
 from app.schemas.refund import RefundOut
+from app.services import manage
 from app.services.bookings import hold_slot
 from app.services.manage import get_booking, request_cancellation
 
@@ -46,6 +47,19 @@ async def create_hold(
         caller_name=payload.caller_name,
         idempotency_key=idempotency_key,
     )
+
+
+@router.get(
+    "/lookup",
+    response_model=list[BookingOut],
+    summary="List bookings by caller phone",
+    dependencies=[Depends(require_agent)],
+)
+async def bookings_by_phone(
+    phone: Annotated[str, Query(min_length=1, max_length=20)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> list[Booking]:
+    return await manage.list_bookings_for_phone(session, phone=phone)
 
 
 @router.get(
