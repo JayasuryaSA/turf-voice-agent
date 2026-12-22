@@ -72,4 +72,18 @@ async def cancel_request(
     payload: CancelRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> RefundRequest:
-    return await request_cancellation(session, booking_id=booking_id, reason=payload.reason)
+    refund, booking, created = await request_cancellation(
+        session, booking_id=booking_id, reason=payload.reason
+    )
+    if created:
+        try:
+            from app.services.telegram import send_refund_approval
+
+            sent = await send_refund_approval(refund_request=refund, booking=booking)
+            async with session.begin():
+                refund.telegram_message_id = sent.message_id
+                session.add(refund)
+        except Exception:
+            # Keep the refund request durable; Telegram delivery can be retried later.
+            pass
+    return refund

@@ -37,5 +37,11 @@ class Settings(BaseSettings):
     # Verifies webhook signatures; set this to the secret configured in Razorpay.
     razorpay_webhook_secret: SecretStr
 
+    # Day 7: Telegram bot for payment links + HITL approvals.
+    telegram_bot_token: SecretStr
+    telegram_admin_chat_id: int
+    # Secret token Telegram sends in X-Telegram-Bot-Api-Secret-Token.
+    telegram_webhook_secret: SecretStr
+
 
 settings = Settings()

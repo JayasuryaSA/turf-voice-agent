@@ -80,6 +80,26 @@ async def resolve_escalation(
     return escalation
 
 
+async def create_escalation(
+    session: AsyncSession,
+    *,
+    caller_phone: str | None,
+    reason: str,
+    summary: str,
+    transcript_snippet: list[dict[str, str]],
+) -> EscalationRequest:
+    async with session.begin():
+        escalation = EscalationRequest(
+            caller_phone=caller_phone,
+            reason=reason,
+            summary=summary,
+            transcript_snippet=transcript_snippet,
+        )
+        session.add(escalation)
+        await session.flush()
+    return escalation
+
+
 async def list_refunds(session: AsyncSession) -> list[RefundRequest]:
     return list(
         (await session.scalars(select(RefundRequest).order_by(RefundRequest.created_at))).all()
@@ -88,10 +108,11 @@ async def list_refunds(session: AsyncSession) -> list[RefundRequest]:
 
 async def request_cancellation(
     session: AsyncSession, *, booking_id: UUID, reason: str
-) -> RefundRequest:
+) -> tuple[RefundRequest, Booking, bool]:
     """Create one live refund request; a second call returns the first one.
 
-    No money moves here — a human approves the refund from Telegram on Day 7.
+    No money moves here — a human approves the refund from Telegram.
+    Returns (refund, booking, created).
     """
     async with session.begin():
         booking = await session.scalar(
@@ -109,7 +130,7 @@ async def request_cancellation(
             )
         )
         if existing is not None:
-            return existing
+            return existing, booking, False
 
         refund = RefundRequest(booking_id=booking_id, reason=reason)
         session.add(refund)
@@ -127,6 +148,6 @@ async def request_cancellation(
                 )
             )
             if raced is not None:
-                return raced
+                return raced, booking, False
             raise AppError(409, "Refund request already exists", "refund_request_exists") from None
-    return refund
+        return refund, booking, True

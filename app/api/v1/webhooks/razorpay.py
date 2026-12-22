@@ -15,6 +15,7 @@ from app.services.payments import (
     parse_webhook,
     verify_webhook_signature,
 )
+from app.services.telegram import send_booking_confirmed
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
@@ -44,4 +45,9 @@ async def razorpay_webhook(
         amount_paise=amount_paise,
         webhook_payload=raw,
     )
+    try:
+        await send_booking_confirmed(booking=booking)
+    except Exception:
+        # Payment + booking confirmation are already durable; notification is best-effort.
+        pass
     return {"ok": True, "booking_id": str(booking.id), "status": booking.status.value}

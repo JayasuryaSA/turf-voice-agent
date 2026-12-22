@@ -7,6 +7,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.db.models.escalation_request import EscalationStatus
 
 
+class EscalationCreate(BaseModel):
+    caller_phone: str | None = Field(default=None, max_length=20, examples=["+919999999999"])
+    reason: str = Field(min_length=1, max_length=1000, examples=["Caller asked for a human"])
+    summary: str = Field(
+        min_length=1,
+        max_length=2000,
+        examples=["Caller wants help changing a booking"],
+    )
+    transcript_snippet: list[dict[str, str]] = Field(default_factory=list)
+
+
 class EscalationOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

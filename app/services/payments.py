@@ -30,6 +30,8 @@ class RazorpayLinkClient(Protocol):
 class PaymentLinkResult:
     payment: Payment
     short_url: str
+    booking: Booking
+    created: bool
 
 
 def _client(client: RazorpayLinkClient | None) -> RazorpayLinkClient:
@@ -96,9 +98,13 @@ async def create_payment_link(
         if existing is not None:
             short_url = _short_url(existing.webhook_payload)
             if existing.status == PaymentStatus.CAPTURED:
-                return PaymentLinkResult(payment=existing, short_url=short_url or "")
+                return PaymentLinkResult(
+                    payment=existing, short_url=short_url or "", booking=booking, created=False
+                )
             if short_url:
-                return PaymentLinkResult(payment=existing, short_url=short_url)
+                return PaymentLinkResult(
+                    payment=existing, short_url=short_url, booking=booking, created=False
+                )
             # Link exists but we didn't persist the URL (shouldn't happen); recreate is
             # safer than guessing. Fall through to create a fresh link.
 
@@ -132,7 +138,9 @@ async def create_payment_link(
         payment.webhook_payload = {"short_url": short_url}
         booking.status = BookingStatus.PENDING_PAYMENT
         await session.flush()
-        return PaymentLinkResult(payment=payment, short_url=short_url)
+        return PaymentLinkResult(
+            payment=payment, short_url=short_url, booking=booking, created=True
+        )
 
 
 def _short_url(payload: dict[str, Any] | None) -> str | None:
