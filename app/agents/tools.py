@@ -159,8 +159,8 @@ def hold_slot(
 def send_payment_link(
     booking_id: str, telegram_handle: str | None = None
 ) -> dict[str, Any] | list[Any]:
-    """Create a Razorpay payment link for a held booking and send it on Telegram."""
-    # shortcut: telegram_handle is ignored because bookings have no customer Telegram chat id.
+    """Create a Razorpay payment link for a held booking and send it to the caller."""
+    # shortcut: telegram_handle is ignored; delivery uses OpenWA (caller phone) or admin Telegram.
     _ = telegram_handle
     return _request("POST", "/payments/link", agent=True, json={"booking_id": booking_id})
 

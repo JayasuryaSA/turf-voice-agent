@@ -45,8 +45,13 @@ class Settings(BaseSettings):
 
     # Day 8: text agent (Gemini) + where tool HTTP calls should go.
     google_api_key: SecretStr
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     app_base_url: str = "http://127.0.0.1:8000"
+
+    # OpenWA: send payment/confirmation messages to customer WhatsApp.
+    openwa_base_url: str = ""
+    openwa_api_key: str = ""
+    openwa_session_id: str = ""
 
 
 settings = Settings()

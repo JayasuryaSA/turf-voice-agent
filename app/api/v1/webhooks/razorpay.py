@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
 from app.core.errors import AppError
+from app.services import whatsapp
 from app.services.payments import (
     capture_payment_and_confirm,
     parse_webhook,
@@ -18,6 +20,7 @@ from app.services.payments import (
 from app.services.telegram import send_booking_confirmed
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+log = logging.getLogger(__name__)
 
 
 @router.post("/razorpay", summary="Razorpay payment webhook")
@@ -46,8 +49,19 @@ async def razorpay_webhook(
         webhook_payload=raw,
     )
     try:
-        await send_booking_confirmed(booking=booking)
+        if whatsapp.configured():
+            await whatsapp.send_text(
+                phone=booking.caller_phone,
+                text=(
+                    "Booking confirmed ✅\n"
+                    f"Booking: {booking.id}\n"
+                    f"Slot: {booking.slot_start_at.isoformat()}\n"
+                    f"Amount: INR {booking.amount_paise / 100:.2f}"
+                ),
+            )
+        else:
+            await send_booking_confirmed(booking=booking)
     except Exception:
         # Payment + booking confirmation are already durable; notification is best-effort.
-        pass
+        log.warning("booking confirmation delivery failed", extra={"booking_id": str(booking.id)})
     return {"ok": True, "booking_id": str(booking.id), "status": booking.status.value}
