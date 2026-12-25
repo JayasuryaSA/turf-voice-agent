@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     app_base_url: str = "http://127.0.0.1:8000"
 
+    # Day 13: Google Cloud credentials for LiveKit Google STT (not GOOGLE_API_KEY).
+    google_application_credentials: str = ""
+    google_stt_language: str = "en-IN"
+
     # OpenWA: send payment/confirmation messages to customer WhatsApp.
     openwa_base_url: str = ""
     openwa_api_key: str = ""
