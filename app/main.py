@@ -17,7 +17,10 @@ from app.api.v1.admin.facilities import router as admin_facilities_router
 from app.api.v1.admin.knowledge import router as admin_knowledge_router
 from app.api.v1.admin.pricing import router as admin_pricing_router
 from app.api.v1.admin.refunds import router as admin_refunds_router
+from app.api.v1.admin.settings import router as admin_settings_router
+from app.api.v1.admin.settings import worker_router as agent_settings_router
 from app.api.v1.admin.sports import router as admin_sports_router
+from app.api.v1.admin.voice import router as admin_voice_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.bookings import router as bookings_router
 from app.api.v1.escalations import router as escalations_router
@@ -68,6 +71,13 @@ TAGS_METADATA: list[dict[str, str]] = [
         "name": "admin-kb",
         "description": "Upload and index knowledge documents for the info agent.",
     },
+    {"name": "admin-settings", "description": "Admin voice, language and greeting settings."},
+    {"name": "admin-voice", "description": "Generate cached Gemini TTS voice previews."},
+    {
+        "name": "agent",
+        "description": "Read-only endpoints for the LiveKit voice worker (agent key).",
+    },
+
     {
         "name": "facilities",
         "description": "Public catalogue of active facilities and their sports.",
@@ -111,6 +121,9 @@ app.include_router(admin_bookings_router)
 app.include_router(admin_escalations_router)
 app.include_router(admin_refunds_router)
 app.include_router(admin_knowledge_router)
+app.include_router(admin_settings_router)
+app.include_router(admin_voice_router)
+app.include_router(agent_settings_router)
 app.include_router(facilities_router)
 app.include_router(kb_router)
 app.include_router(slots_router)
