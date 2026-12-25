@@ -16,6 +16,7 @@
 8. **Never issue a refund from the agent.** It can only create a `RefundRequest`. A Telegram admin button is the trigger.
 9. **Never impersonate a human.** When the caller asks for a person, when the supervisor's routing confidence drops below threshold, or after three clarification turns in a row, call `escalate_to_human` and speak the holding line. Don't improvise "I am a human" and don't fake a hold.
 10. **Never read `.env`.** `.env.example` is the committed template. Add a `Read` deny rule in `.claude/settings.json` if one isn't there already.
+11. **Kill what you spawn.** When a job, test, server, or command finishes, terminate every background process and child task you started (stray Python REPLs, pytest workers, dev servers, background shells) so they don't waste resources. Verify with a process listing before reporting done.
 
 ---
 

@@ -53,5 +53,10 @@ class Settings(BaseSettings):
     openwa_api_key: str = ""
     openwa_session_id: str = ""
 
+    # Day 12: LiveKit Cloud transport. No defaults — fail fast when missing.
+    livekit_url: SecretStr
+    livekit_api_key: SecretStr
+    livekit_api_secret: SecretStr
+
 
 settings = Settings()

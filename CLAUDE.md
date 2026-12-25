@@ -24,6 +24,7 @@
 - **Raw body on the webhook** route — before any JSON parser.
 - **`SELECT ... FOR UPDATE`** on the slot row when holding; re-check capacity inside the transaction.
 - **uv only.** No `pip install` in docs or scripts.
+- **Kill what you spawn.** When a job finishes, terminate every background process/child task you started; verify none remain.
 
 ---
 

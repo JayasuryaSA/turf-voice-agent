@@ -23,6 +23,9 @@ TEST_TELEGRAM_BOT_TOKEN = "123456:test-telegram-token"
 TEST_TELEGRAM_ADMIN_CHAT_ID = "999001"
 TEST_TELEGRAM_WEBHOOK_SECRET = "test-telegram-webhook-secret"
 TEST_GOOGLE_API_KEY = "test-google-api-key"
+TEST_LIVEKIT_URL = "wss://test.livekit.cloud"
+TEST_LIVEKIT_API_KEY = "APItestkey"
+TEST_LIVEKIT_API_SECRET = "test-livekit-secret-not-for-prod-123456"
 
 os.environ.setdefault("APP_DATABASE_URL", "postgresql+asyncpg://turf:turf@127.0.0.1:5432/turf")
 os.environ.setdefault("ADMIN_EMAIL", TEST_ADMIN_EMAIL)
@@ -39,3 +42,6 @@ os.environ.setdefault("GOOGLE_API_KEY", TEST_GOOGLE_API_KEY)
 os.environ.setdefault("OPENWA_BASE_URL", "")
 os.environ.setdefault("OPENWA_API_KEY", "")
 os.environ.setdefault("OPENWA_SESSION_ID", "")
+os.environ.setdefault("LIVEKIT_URL", TEST_LIVEKIT_URL)
+os.environ.setdefault("LIVEKIT_API_KEY", TEST_LIVEKIT_API_KEY)
+os.environ.setdefault("LIVEKIT_API_SECRET", TEST_LIVEKIT_API_SECRET)
