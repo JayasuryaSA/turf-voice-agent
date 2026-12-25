@@ -1,5 +1,7 @@
-"""Text-first booking agent (Day 9: LangGraph)."""
+"""Single entry point: supervisor -> scoped booking / info / cancel subagents."""
 
-from app.agents.graph import build_agent, run_turn
+from app.agents.subagents import build_supervisor, run_turn
 
 __all__ = ["build_agent", "run_turn"]
+
+build_agent = build_supervisor

@@ -6,13 +6,21 @@ from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
 Intent = Literal["book", "cancel", "info", "escalate", "unknown"]
+Route = Literal["booking", "info", "cancel", "escalate"]
 Stage = Literal["greet", "collect", "confirm", "hold", "payment", "cancel", "info", "close"]
 
 
 class AgentState(TypedDict, total=False):
+    """Single state shared by the supervisor and every subagent."""
+
     messages: Annotated[list[AnyMessage], add_messages]
     stage: Stage
     intent: Intent
+    route: Route
+    confidence: float
+    escalation_reason: str | None
+    clarification_turns: int
+    needs_clarification: bool
     facility_slug: str | None
     sport_slug: str | None
     day: str | None  # YYYY-MM-DD

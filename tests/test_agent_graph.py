@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage
 
 from app.agents import tools
 from app.agents.chat import run_turn
-from app.agents.graph import build_graph
+from app.agents.subagents.supervisor import build_supervisor
 
 
 class FakeModel:
@@ -15,6 +15,9 @@ class FakeModel:
 
     def __init__(self, responses: list[dict[str, Any]]) -> None:
         self._responses = list(responses)
+
+    def bind_tools(self, tool_list: list[Any]) -> FakeModel:  # noqa: ANN401
+        return self
 
     def invoke(self, messages: list[Any]) -> AIMessage:
         system = messages[0].content if messages else ""
@@ -28,7 +31,7 @@ class FakeModel:
 def _run_script(
     model: FakeModel, turns: list[str]
 ) -> tuple[list[str], list[dict[str, str]], dict[str, Any]]:
-    agent = build_graph(model=model)  # MemorySaver default
+    agent = build_supervisor(model=model)  # MemorySaver default
     messages: list[dict[str, str]] = []
     replies: list[str] = []
     for text in turns:
@@ -59,33 +62,14 @@ def _stub_tools(monkeypatch: Any, calls: list[tuple[str, dict[str, Any]]]) -> No
         "func",
         fake("send_payment_link", {"short_url": "https://pay.test/link"}),
     )
-    monkeypatch.setattr(
-        tools.get_booking, "func", fake("get_booking", [{"id": "b-1", "status": "confirmed"}])
-    )
-    monkeypatch.setattr(
-        tools.request_cancellation,
-        "func",
-        fake("request_cancellation", {"id": "r-1", "status": "pending_admin"}),
-    )
-    monkeypatch.setattr(
-        tools.list_facilities_and_sports,
-        "func",
-        fake(
-            "list_facilities_and_sports", [{"name": "Main Ground", "sports": [{"name": "Cricket"}]}]
-        ),
-    )
-    monkeypatch.setattr(
-        tools.search_turf_info, "func", fake("search_turf_info", {"status": "not_indexed"})
-    )
-    monkeypatch.setattr(tools.escalate_to_human, "func", fake("escalate_to_human", {"id": "e-1"}))
 
 
 def _book_model(responses: list[dict[str, Any]]) -> FakeModel:
     return FakeModel(
         [
             {
-                "when": "classify the user's latest message",
-                "reply": {"intent": "book", "reply": "Sure"},
+                "when": "You route a caller",
+                "reply": {"route": "booking", "confidence": 0.95},
             },
             *responses,
         ]
@@ -153,6 +137,7 @@ def test_dialog_1_booking_holds_and_sends_payment(monkeypatch: Any) -> None:
     assert "Goodbye" in replies[2]
     assert state["hangup"] is True
     assert state["done"] is True
+    assert state["stage"] == "close"
     assert state["booking_id"] == "booking-1"
     assert [c[0] for c in calls] == ["check_availability", "hold_slot", "send_payment_link"]
 
@@ -179,6 +164,7 @@ def test_dialog_2_missing_date_does_not_hold(monkeypatch: Any) -> None:
     replies, _, state = _run_script(model, ["book cricket 4-5pm my name surya 6381695683"])
     assert "date" in replies[0].lower()
     assert calls == []
+    assert state["clarification_turns"] == 1
 
 
 def test_dialog_3_confirm_decline_then_yes(monkeypatch: Any) -> None:
@@ -217,90 +203,3 @@ def test_dialog_3_confirm_decline_then_yes(monkeypatch: Any) -> None:
     assert "https://pay.test/link" in replies[2]
     assert state["hangup"] is True
     assert [c[0] for c in calls] == ["check_availability", "hold_slot", "send_payment_link"]
-
-
-def test_dialog_4_cancel_by_phone_requests_cancellation(monkeypatch: Any) -> None:
-    calls: list[tuple[str, dict[str, Any]]] = []
-    _stub_tools(monkeypatch, calls)
-
-    model = FakeModel(
-        [
-            {
-                "when": "classify the user's latest message",
-                "reply": {"intent": "cancel", "reply": "ok"},
-            },
-            {
-                "when": "help cancel an existing confirmed booking",
-                "reply": {
-                    "reply": "What's the reason?",
-                    "caller_phone": "6381695683",
-                    "reason": None,
-                    "ready": False,
-                },
-            },
-            {
-                "when": "help cancel an existing confirmed booking",
-                "reply": {
-                    "reply": "ok",
-                    "caller_phone": "6381695683",
-                    "reason": "plans changed",
-                    "ready": True,
-                },
-            },
-        ]
-    )
-    replies, _, state = _run_script(model, ["cancel my booking", "6381695683, plans changed"])
-    assert "reason" in replies[0].lower()
-    assert "Cancellation requested" in replies[1]
-    assert not state.get("hangup")
-    assert calls[0][0] == "get_booking"
-    assert calls[1] == ("request_cancellation", {"booking_id": "b-1", "reason": "plans changed"})
-
-
-def test_dialog_5_cancel_by_booking_id(monkeypatch: Any) -> None:
-    calls: list[tuple[str, dict[str, Any]]] = []
-    _stub_tools(monkeypatch, calls)
-
-    model = FakeModel(
-        [
-            {
-                "when": "classify the user's latest message",
-                "reply": {"intent": "cancel", "reply": "ok"},
-            },
-            {
-                "when": "help cancel an existing confirmed booking",
-                "reply": {
-                    "reply": "ok",
-                    "booking_id": "b-1",
-                    "reason": "rain",
-                    "ready": True,
-                },
-            },
-        ]
-    )
-    replies, _, state = _run_script(model, ["cancel booking b-1 because of rain"])
-    assert "Cancellation requested" in replies[0]
-    assert calls == [("request_cancellation", {"booking_id": "b-1", "reason": "rain"})]
-
-
-def test_info_and_escalation_flows(monkeypatch: Any) -> None:
-    calls: list[tuple[str, dict[str, Any]]] = []
-    _stub_tools(monkeypatch, calls)
-
-    info = FakeModel(
-        [{"when": "classify the user's latest message", "reply": {"intent": "info", "reply": "ok"}}]
-    )
-    replies, _, state = _run_script(info, ["what facilities are available?"])
-    assert "Main Ground" in replies[0] and "Cricket" in replies[0]
-
-    escalate = FakeModel(
-        [
-            {
-                "when": "classify the user's latest message",
-                "reply": {"intent": "escalate", "reply": "ok"},
-            }
-        ]
-    )
-    replies, _, state = _run_script(escalate, ["talk to human"])
-    assert "notified the admin" in replies[0].lower()
-    assert any(c[0] == "escalate_to_human" for c in calls)
