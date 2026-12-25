@@ -15,3 +15,5 @@ uploads/
 PROGRESS.md
 ROADMAP.md
 opencode.json
+data/uploads/*
+!data/uploads/.gitkeep

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.admin.bookings import router as admin_bookings_router
 from app.api.v1.admin.escalations import router as admin_escalations_router
 from app.api.v1.admin.facilities import router as admin_facilities_router
+from app.api.v1.admin.knowledge import router as admin_knowledge_router
 from app.api.v1.admin.pricing import router as admin_pricing_router
 from app.api.v1.admin.refunds import router as admin_refunds_router
 from app.api.v1.admin.sports import router as admin_sports_router
@@ -21,6 +22,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.bookings import router as bookings_router
 from app.api.v1.escalations import router as escalations_router
 from app.api.v1.facilities import router as facilities_router
+from app.api.v1.kb import router as kb_router
 from app.api.v1.payments import router as payments_router
 from app.api.v1.slots import router as slots_router
 from app.api.v1.webhooks.razorpay import router as razorpay_webhook_router
@@ -63,9 +65,14 @@ TAGS_METADATA: list[dict[str, str]] = [
         "description": "Review refund requests (approval is a Telegram action).",
     },
     {
+        "name": "admin-kb",
+        "description": "Upload and index knowledge documents for the info agent.",
+    },
+    {
         "name": "facilities",
         "description": "Public catalogue of active facilities and their sports.",
     },
+    {"name": "kb", "description": "Public knowledge-base search for grounded answers."},
     {"name": "slots", "description": "Public one-hour availability with remaining capacity."},
     {
         "name": "bookings",
@@ -103,7 +110,9 @@ app.include_router(admin_pricing_router)
 app.include_router(admin_bookings_router)
 app.include_router(admin_escalations_router)
 app.include_router(admin_refunds_router)
+app.include_router(admin_knowledge_router)
 app.include_router(facilities_router)
+app.include_router(kb_router)
 app.include_router(slots_router)
 app.include_router(bookings_router)
 app.include_router(escalations_router)

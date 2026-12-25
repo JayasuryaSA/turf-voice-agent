@@ -207,14 +207,12 @@ def escalate_to_human(
 
 
 @tool
-def search_turf_info(query: str, tag: str | None = None) -> dict[str, Any]:
-    """Search turf knowledge base (rules, FAQs, policies). Stub until Day 11."""
-    return {
-        "status": "not_indexed",
-        "message": "Knowledge base search is not wired yet (Day 11).",
-        "query": query,
-        "tag": tag,
-    }
+def search_turf_info(query: str, tag: str | None = None) -> dict[str, Any] | list[Any]:
+    """Search turf knowledge base (rules, FAQs, pricing, policies). Returns cited chunks."""
+    params: dict[str, Any] = {"q": query, "k": 3}
+    if tag:
+        params["tag"] = tag
+    return _request("GET", "/kb/search", params=params)
 
 
 ALL_TOOLS = [

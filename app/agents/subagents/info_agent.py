@@ -13,8 +13,8 @@ TOOLS = [
 ]
 
 SYSTEM = """You answer turf rules, FAQs, facilities and pricing questions using search_turf_info.
-Do not guess facts that are not in the knowledge base; say you don't know
-or offer to connect an admin.
+Answer only from retrieved chunks. When you use a chunk, include its citation (e.g. "From ...").
+If nothing relevant is found or the KB is unavailable, say you don't know and offer an admin.
 Never book, hold, or cancel a slot."""
 
 
