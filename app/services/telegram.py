@@ -15,6 +15,7 @@ from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from app.core.config import settings
 from app.core.errors import AppError
 from app.db.models import Booking, EscalationRequest, RefundRequest
+from app.services.slots import format_slot
 
 
 @dataclass(slots=True, frozen=True)
@@ -64,8 +65,23 @@ async def send_booking_confirmed(
     text = (
         "Booking confirmed ✅\n"
         f"Booking: {booking.id}\n"
-        f"Slot: {booking.slot_start_at.isoformat()}\n"
+        f"Slot: {format_slot(booking.slot_start_at)}\n"
         f"Amount: INR {booking.amount_paise / 100:.2f}"
+    )
+    message = await _bot(bot).send_message(chat_id=target, text=text)
+    return SentMessage(message_id=message.message_id)
+
+
+async def send_late_payment_refunded(
+    *, booking: Booking, chat_id: int | None = None, bot: Bot | None = None
+) -> SentMessage:
+    target = settings.telegram_admin_chat_id if chat_id is None else chat_id
+    text = (
+        "Late payment refunded\n"
+        f"Booking: {booking.id}\n"
+        f"Caller: {booking.caller_name} ({booking.caller_phone})\n"
+        f"Amount: INR {booking.amount_paise / 100:.2f}\n"
+        "The payment arrived after the hold expired, so it was refunded in full."
     )
     message = await _bot(bot).send_message(chat_id=target, text=text)
     return SentMessage(message_id=message.message_id)

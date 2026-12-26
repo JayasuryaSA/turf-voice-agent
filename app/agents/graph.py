@@ -12,6 +12,9 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from psycopg import Connection
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 from app.agents import tools
 from app.agents.state import AgentState
@@ -21,7 +24,7 @@ LOCAL_TZ = timezone(timedelta(hours=5, minutes=30))
 PROMPTS = Path(__file__).parent / "prompts"
 REQUIRED_BOOKING = ("facility_slug", "sport_slug", "day", "start_at", "caller_name", "caller_phone")
 BookingGraph = CompiledStateGraph[AgentState, None, AgentState, AgentState]
-_CHECKPOINTER_CMS: list[Any] = []
+_CHECKPOINTER_POOLS: list[ConnectionPool[Connection[dict[str, Any]]]] = []
 
 
 def _prompt(name: str) -> str:
@@ -72,6 +75,45 @@ def _llm_json(model: Any, system: str, messages: list[AnyMessage]) -> dict[str, 
     return {}
 
 
+def _catalog_text() -> str:
+    """Facilities and sports with their slugs, so the model can list them and pick valid slugs."""
+    facilities = tools.list_facilities_and_sports.invoke({})
+    if not isinstance(facilities, list):
+        return "(unavailable right now)"
+    lines = []
+    for facility in facilities:
+        if not isinstance(facility, dict):
+            continue
+        sports = ", ".join(
+            f"{sport.get('name')} ({sport.get('slug')})"
+            for sport in facility.get("sports") or []
+            if isinstance(sport, dict)
+        )
+        lines.append(f"- {facility.get('name')} ({facility.get('slug')}): {sports}")
+    return "\n".join(lines) or "(none)"
+
+
+def _spoken_summary(details: dict[str, Any]) -> str:
+    """The confirm question as the caller hears it: no slugs or ISO timestamps, and short.
+
+    A long read-out is also where "yes" gets said over the agent and lost.
+    """
+    try:
+        when = datetime.fromisoformat(details["start_at"])
+        when = when.astimezone(LOCAL_TZ) if when.tzinfo else when
+        clock = when.strftime("%I:%M %p" if when.minute else "%I %p").lstrip("0")
+        slot = f"{when:%A} {when.day} {when:%B} at {clock}"
+    except ValueError:
+        slot = f"{details['day']} {details['start_at']}"
+    phone = details["caller_phone"]
+    digits = " ".join(c for c in phone if c.isdigit()) or phone  # spaced so TTS reads each digit
+    return (
+        f"Please confirm: {details['sport_slug'].replace('-', ' ')} at "
+        f"{details['facility_slug'].replace('-', ' ')} on {slot}, for {details['caller_name']}, "
+        f"phone {digits}. Say yes to book, or tell me what to change."
+    )
+
+
 def _merge(data: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {k: data[k] for k in keys if isinstance(data.get(k), str) and data[k]}
 
@@ -84,7 +126,9 @@ def build_booking_agent(model: Any | None = None) -> BookingGraph:  # noqa: ANN4
         known = {k: dict(state).get(k) for k in [*REQUIRED_BOOKING, "booking_id"]}
         data = _llm_json(
             llm,
-            _prompt("collect.md").format(known=json.dumps(known, ensure_ascii=False))
+            _prompt("collect.md").format(
+                known=json.dumps(known, ensure_ascii=False), catalog=_catalog_text()
+            )
             + f"\nCurrent date/time: {_now()} (Asia/Kolkata).",
             messages,
         )
@@ -92,22 +136,22 @@ def build_booking_agent(model: Any | None = None) -> BookingGraph:  # noqa: ANN4
         missing = [k for k in REQUIRED_BOOKING if not updates.get(k)]
         prior = int(state.get("clarification_turns", 0))
         if not missing:
-            summary = (
-                f"Please confirm: {updates['sport_slug']} at {updates['facility_slug']} "
-                f"on {updates['day']} {updates['start_at']} for {updates['caller_name']} "
-                f"({updates['caller_phone']}). Reply 'yes' to proceed or tell me what to change."
-            )
             return {
                 **updates,
                 "stage": "confirm",
                 "clarification_turns": 0,
-                "messages": [AIMessage(content=summary)],
+                "messages": [AIMessage(content=_spoken_summary(updates))],
             }
         reply = str(data.get("reply") or "Please share the missing booking details.")
+        # Only turns the model could not make sense of count towards the three-in-a-row
+        # escalation. A caller who gives or corrects a detail, or asks a question we answered, is
+        # cooperating. A missing or non-boolean `understood` counts as not understood.
+        progressed = any(updates.get(k) and updates[k] != known.get(k) for k in REQUIRED_BOOKING)
+        understood = data.get("understood") is True
         return {
             **updates,
             "stage": "collect",
-            "clarification_turns": prior + 1,
+            "clarification_turns": 0 if progressed or understood else prior + 1,
             "needs_clarification": True,
             "messages": [AIMessage(content=reply)],
         }
@@ -117,18 +161,38 @@ def build_booking_agent(model: Any | None = None) -> BookingGraph:  # noqa: ANN4
         details = {k: dict(state).get(k) for k in REQUIRED_BOOKING}
         data = _llm_json(
             llm,
-            _prompt("confirm.md").format(details=json.dumps(details, ensure_ascii=False)),
+            _prompt("confirm.md").format(
+                details=json.dumps(details, ensure_ascii=False), catalog=_catalog_text()
+            ),
             messages,
         )
         if data.get("confirmed"):
             return {"confirmed": True, "clarification_turns": 0, "stage": "hold"}
+        # A change made here must reach the state, or "yes" would book the old details. We read
+        # the new details back ourselves: the model's own sentence is not fit to be spoken.
+        changes = {k: v for k, v in _merge(data, *REQUIRED_BOOKING).items() if v != details.get(k)}
+        if changes:
+            return {
+                **changes,
+                "confirmed": False,
+                "stage": "confirm",
+                "clarification_turns": 0,
+                "needs_clarification": True,
+                "messages": [AIMessage(content=_spoken_summary({**details, **changes}))],
+            }
         reply = str(
             data.get("reply") or "Please reply with 'yes' to confirm, or tell me what to change."
         )
         return {
             "confirmed": False,
             "stage": "confirm",
-            "clarification_turns": int(state.get("clarification_turns", 0)) + 1,
+            # Same rule as collect: a message we made sense of (even an off-topic one we declined)
+            # is not a failed turn.
+            "clarification_turns": (
+                0
+                if data.get("understood") is True
+                else int(state.get("clarification_turns", 0)) + 1
+            ),
             "needs_clarification": True,
             "messages": [AIMessage(content=reply)],
         }
@@ -280,9 +344,17 @@ def build_postgres_checkpointer() -> PostgresSaver:
     dsn = settings.app_database_url.get_secret_value().replace(
         "postgresql+asyncpg://", "postgresql://", 1
     )
-    cm = PostgresSaver.from_conn_string(dsn)
-    saver = cm.__enter__()
+    # A pool gives concurrent turns separate DB connections instead of sharing one.
+    pool: ConnectionPool[Connection[dict[str, Any]]] = ConnectionPool(
+        dsn,
+        min_size=2,
+        max_size=20,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        open=True,
+    )
+    pool.wait()
+    saver = PostgresSaver(pool)
     saver.setup()
-    # shortcut: keep the connection context manager alive for the process lifetime
-    _CHECKPOINTER_CMS.append(cm)
+    # Keep the pool alive for the process lifetime; wait() raises if Postgres is down.
+    _CHECKPOINTER_POOLS.append(pool)
     return saver

@@ -50,7 +50,9 @@ class Settings(BaseSettings):
 
     # Day 13: Google Cloud credentials for LiveKit Google STT (not GOOGLE_API_KEY).
     google_application_credentials: str = ""
-    google_stt_language: str = "en-IN"
+    # The STT language itself comes from the admin's Agent Settings, not from here.
+    # True: also listen for the Hindi/English pair (e.g. Hinglish). Switch off if STT misbehaves.
+    google_stt_mixed_language: bool = True
 
     # OpenWA: send payment/confirmation messages to customer WhatsApp.
     openwa_base_url: str = ""

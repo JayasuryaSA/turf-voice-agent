@@ -21,6 +21,7 @@ from app.api.v1.admin.settings import router as admin_settings_router
 from app.api.v1.admin.settings import worker_router as agent_settings_router
 from app.api.v1.admin.sports import router as admin_sports_router
 from app.api.v1.admin.voice import router as admin_voice_router
+from app.api.v1.agent import router as agent_brain_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.bookings import router as bookings_router
 from app.api.v1.escalations import router as escalations_router
@@ -77,6 +78,10 @@ TAGS_METADATA: list[dict[str, str]] = [
         "name": "agent",
         "description": "Read-only endpoints for the LiveKit voice worker (agent key).",
     },
+    {
+        "name": "agent-brain",
+        "description": "Shared LangGraph turn endpoint used by the voice worker (agent key).",
+    },
 
     {
         "name": "facilities",
@@ -124,6 +129,7 @@ app.include_router(admin_knowledge_router)
 app.include_router(admin_settings_router)
 app.include_router(admin_voice_router)
 app.include_router(agent_settings_router)
+app.include_router(agent_brain_router)
 app.include_router(facilities_router)
 app.include_router(kb_router)
 app.include_router(slots_router)

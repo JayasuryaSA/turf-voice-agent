@@ -5,6 +5,7 @@ The webhook is the only code path that confirms a booking after money moves.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 from dataclasses import dataclass
@@ -17,7 +18,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.errors import AppError
-from app.db.models import Booking, BookingStatus, Payment, PaymentStatus
+from app.db.models import (
+    Booking,
+    BookingStatus,
+    Payment,
+    PaymentStatus,
+    RefundRequest,
+    RefundStatus,
+)
+from app.services.hitl import RazorpayRefundClient, approve_refund
+
+# capture_payment_and_confirm refuses these: the money arrived but the booking can't be confirmed
+# (hold ran out, booking expired or cancelled) or the payment was already refunded.
+LATE_PAYMENT_CODES = frozenset(
+    {"hold_expired", "booking_not_confirmable", "payment_not_capturable"}
+)
 
 
 class RazorpayLinkClient(Protocol):
@@ -117,7 +132,9 @@ async def create_payment_link(
         session.add(payment)
         await session.flush()
 
-        link = razorpay.create(
+        # The SDK does blocking HTTP; a worker thread keeps the event loop free for other calls.
+        link = await asyncio.to_thread(
+            razorpay.create,
             {
                 "amount": booking.amount_paise,
                 "currency": "INR",
@@ -127,7 +144,7 @@ async def create_payment_link(
                 "customer": {"name": booking.caller_name, "contact": booking.caller_phone},
                 "notify": {"sms": False, "email": False},
                 "notes": {"booking_id": str(booking.id), "payment_id": str(payment.id)},
-            }
+            },
         )
         link_id = _str_field(link, "id")
         short_url = _str_field(link, "short_url")
@@ -256,6 +273,58 @@ async def capture_payment_and_confirm(
         booking.hold_expires_at = None
         await session.flush()
         return booking
+
+
+async def refund_late_payment(
+    session: AsyncSession,
+    *,
+    link_id: str,
+    razorpay_payment_id: str,
+    amount_paise: int,
+    webhook_payload: dict[str, Any],
+    refund_client: RazorpayRefundClient | None = None,
+) -> tuple[Booking, bool]:
+    """Refund in full a payment that arrived for a booking that can no longer be confirmed.
+
+    The payment and a refund request are committed first and only then is Razorpay asked to
+    refund. If that call fails the request stays pending: nothing is lost, and the webhook retry
+    finishes the job. Returns (booking, refunded_now); False when it was refunded earlier.
+    """
+    async with session.begin():
+        payment = await _find_payment_for_webhook(
+            session, link_id=link_id, razorpay_payment_id=razorpay_payment_id
+        )
+        if payment is None:
+            raise AppError(404, "Payment not found for webhook", "payment_not_found")
+        booking = await session.scalar(
+            select(Booking).where(Booking.id == payment.booking_id).with_for_update()
+        )
+        if booking is None:
+            raise AppError(404, "Booking not found", "booking_not_found")
+        if payment.status == PaymentStatus.REFUNDED:
+            return booking, False
+        if amount_paise != payment.amount_paise:
+            raise AppError(409, "Payment amount does not match booking", "amount_mismatch")
+
+        payment.status = PaymentStatus.CAPTURED
+        payment.razorpay_payment_id = razorpay_payment_id
+        payment.webhook_payload = webhook_payload
+        refund = await session.scalar(
+            select(RefundRequest).where(
+                RefundRequest.booking_id == booking.id,
+                RefundRequest.status != RefundStatus.DENIED,
+            )
+        )
+        if refund is None:
+            refund = RefundRequest(
+                booking_id=booking.id, reason="Payment arrived after the booking hold expired"
+            )
+            session.add(refund)
+        await session.flush()
+        refund_id = refund.id
+
+    result = await approve_refund(session, refund_id=refund_id, refund_client=refund_client)
+    return result.booking, result.changed
 
 
 async def _find_payment_for_webhook(

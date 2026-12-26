@@ -35,6 +35,15 @@ def build_tts(
     )
 
 
+def set_tts_language(tts: google.TTS, voice_id: str, language: str) -> None:
+    """Switch the spoken language mid-call.
+
+    update_options rebuilds the whole voice from the arguments it is given, so the voice
+    name and model must be passed again or the call falls back to a default voice.
+    """
+    tts.update_options(language=language, voice_name=voice_id, model_name=DEFAULT_TTS_MODEL)
+
+
 def _write_cache(path: Path, audio: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")

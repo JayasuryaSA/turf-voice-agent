@@ -4,30 +4,36 @@ from __future__ import annotations
 
 import asyncio
 import io
+import threading
+import time
 import wave
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from jose import jwt
-from livekit.agents import AgentServer
+from livekit.agents import AgentServer, ModelSettings, llm
 from livekit.agents.types import NOT_GIVEN
 from livekit.plugins import google
 from pydantic import ValidationError
 
+from app.api.v1 import agent as agent_brain
 from app.core.config import settings
 from app.core.security import create_access_token
 from app.main import app
 from app.schemas.agent_config import VOICE_IDS, AgentSettingsUpdate
 from app.services import voice_preview
+from app.voice.agent import FALLBACK, BrainAgent, BrainPlaceholderLLM, last_user_text
 from app.voice.worker import (
     WorkerSettings,
-    build_llm,
     build_stt,
+    caller_language,
     entrypoint,
     fetch_agent_settings,
+    fetch_stt_hints,
     server,
 )
 from scripts.livekit_cli_join import build_join_token
@@ -50,7 +56,12 @@ def test_worker_registers_stt_entrypoint() -> None:
     assert callable(entrypoint)
 
 
-def test_build_stt_passes_language_and_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def _captured_stt(
+    monkeypatch: pytest.MonkeyPatch,
+    *args: Any,  # noqa: ANN401
+    mixed: bool = True,
+    credentials: str = "",
+) -> dict[str, object]:
     captured: dict[str, object] = {}
 
     class FakeSTT:
@@ -58,31 +69,107 @@ def test_build_stt_passes_language_and_credentials(monkeypatch: pytest.MonkeyPat
             captured.update(kwargs)
 
     monkeypatch.setattr(google, "STT", FakeSTT)
-    monkeypatch.setattr(settings, "google_stt_language", "en-IN")
-    monkeypatch.setattr(settings, "google_application_credentials", "")
-
-    build_stt()
-
-    assert captured == {"languages": "en-IN", "credentials_file": NOT_GIVEN}
-
-    monkeypatch.setattr(settings, "google_application_credentials", "C:/tmp/sa.json")
-    build_stt()
-    assert captured["credentials_file"] == "C:/tmp/sa.json"
+    monkeypatch.setattr(settings, "google_stt_mixed_language", mixed)
+    monkeypatch.setattr(settings, "google_application_credentials", credentials)
+    build_stt(*args)
+    return captured
 
 
-def test_build_llm_passes_model_and_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, object] = {}
+def test_build_stt_follows_admin_language_and_hears_mixed_speech(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _captured_stt(monkeypatch, "hi-IN")["languages"] == ["hi-IN", "en-IN"]
+    assert _captured_stt(monkeypatch, "en-IN")["languages"] == ["en-IN", "hi-IN"]
+    assert _captured_stt(monkeypatch, "en-US")["languages"] == ["en-US"]
 
-    class FakeLLM:
+
+def test_build_stt_mixed_language_can_be_switched_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _captured_stt(monkeypatch, "en-IN", mixed=False)["languages"] == ["en-IN"]
+
+
+def test_build_stt_boosts_hints_and_passes_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _captured_stt(monkeypatch, "en-IN", ["Cricket", "play Cricket"])
+    assert captured["keywords"] == [("Cricket", 10.0), ("play Cricket", 10.0)]
+    assert captured["credentials_file"] == NOT_GIVEN
+
+    assert _captured_stt(monkeypatch, "en-IN")["keywords"] == NOT_GIVEN
+    assert (
+        _captured_stt(monkeypatch, "en-IN", credentials="C:/tmp/sa.json")["credentials_file"]
+        == "C:/tmp/sa.json"
+    )
+
+
+def _fake_facilities_client(payload: object, captured: dict[str, Any]) -> type:
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> object:
+            return payload
+
+    class FakeClient:
         def __init__(self, **kwargs: object) -> None:
-            captured.update(kwargs)
+            return None
 
-    monkeypatch.setattr(google, "LLM", FakeLLM)
-    build_llm()
-    assert captured == {
-        "model": settings.gemini_model,
-        "api_key": settings.google_api_key.get_secret_value(),
-    }
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str) -> FakeResponse:
+            captured["url"] = url
+            return FakeResponse()
+
+    return FakeClient
+
+
+def test_fetch_stt_hints_lists_facilities_and_sports(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+    facilities = [
+        {"name": "Main Ground", "sports": [{"name": "Cricket"}, {"name": "Football"}]},
+        {"name": "Court 1", "sports": [{"name": "Badminton"}, {"name": "Cricket"}]},
+    ]
+    monkeypatch.setattr(
+        "app.voice.worker.httpx.AsyncClient", _fake_facilities_client(facilities, captured)
+    )
+
+    assert asyncio.run(fetch_stt_hints()) == [
+        "Main Ground",
+        "Cricket",
+        "play Cricket",
+        "Football",
+        "play Football",
+        "Court 1",
+        "Badminton",
+        "play Badminton",
+    ]
+    assert captured["url"] == f"{settings.app_base_url}/facilities"
+
+
+def test_fetch_stt_hints_is_empty_when_api_fails_or_is_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DownClient:
+        def __init__(self, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> DownClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str) -> Any:  # noqa: ANN401
+            raise httpx.ConnectError("api down")
+
+    monkeypatch.setattr("app.voice.worker.httpx.AsyncClient", DownClient)
+    assert asyncio.run(fetch_stt_hints()) == []
+
+    monkeypatch.setattr(
+        "app.voice.worker.httpx.AsyncClient", _fake_facilities_client({"oops": 1}, {})
+    )
+    assert asyncio.run(fetch_stt_hints()) == []
 
 
 def test_fetch_agent_settings_reads_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,7 +272,7 @@ def test_synthesize_preview_caches_wav(
             return None
 
     monkeypatch.setattr(voice_preview, "CACHE_DIR", tmp_path / "cache")
-    monkeypatch.setattr(voice_preview, "build_tts", lambda *_: FakeTTS())
+    monkeypatch.setattr(voice_preview, "build_tts", lambda *_, **__: FakeTTS())
 
     first, hit1 = asyncio.run(voice_preview.synthesize_preview("Charon", "Hello turf"))
     second, hit2 = asyncio.run(voice_preview.synthesize_preview("Charon", "Hello turf"))
@@ -196,3 +283,322 @@ def test_synthesize_preview_caches_wav(
     with wave.open(io.BytesIO(first), "rb") as wav:
         assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
         assert wav.getnframes() == 120
+
+
+def test_agent_turn_requires_agent_key_and_valid_payload() -> None:
+    assert client.post("/agent/turn", json={"thread_id": "r", "text": "hi"}).status_code == 401
+    assert (
+        client.post(
+            "/agent/turn",
+            json={"thread_id": "r", "text": ""},
+            headers={"X-Agent-Key": TEST_AGENT_KEY},
+        ).status_code
+        == 422
+    )
+
+
+def test_agent_turn_delegates_to_shared_brain(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeSupervisor:
+        def get_state(self, config: dict[str, Any]) -> SimpleNamespace:
+            captured["config"] = config
+            return SimpleNamespace(values={"hangup": True})
+
+    def fake_run_turn(
+        supervisor: Any,
+        messages: list[Any],
+        text: str,
+        *,
+        thread_id: str,
+    ) -> tuple[str, list[dict[str, str]]]:
+        captured["supervisor"] = supervisor
+        captured["messages"] = messages
+        captured["text"] = text
+        captured["thread_id"] = thread_id
+        return "Payment link sent. Goodbye!", []
+
+    monkeypatch.setattr(agent_brain, "get_supervisor", lambda: FakeSupervisor())
+    monkeypatch.setattr(agent_brain, "run_turn", fake_run_turn)
+
+    response = client.post(
+        "/agent/turn",
+        json={"thread_id": "turf-echo", "text": "yes"},
+        headers={"X-Agent-Key": TEST_AGENT_KEY},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"reply": "Payment link sent. Goodbye!", "hangup": True}
+    assert captured["text"] == "yes"
+    assert captured["thread_id"] == "turf-echo"
+    assert captured["messages"] == []
+    assert captured["config"] == {"configurable": {"thread_id": "turf-echo"}}
+
+
+def test_placeholder_llm_keeps_livekit_pipeline_active() -> None:
+    model = BrainPlaceholderLLM()
+    assert isinstance(model, llm.LLM)
+    with pytest.raises(NotImplementedError):
+        model.chat(chat_ctx=llm.ChatContext())
+
+
+def test_last_user_text_reads_livekit_transcript_content() -> None:
+    ctx = llm.ChatContext()
+    ctx.add_message(role="user", content=["Who are you?"])
+    ctx.add_message(role="assistant", content="Turf assistant")
+    ctx.add_message(role="user", content=["Book ", "a turf"])
+    assert last_user_text(ctx) == "Book a turf"
+
+
+def _ctx_with(text: str) -> llm.ChatContext:
+    ctx = llm.ChatContext()
+    ctx.add_message(role="user", content=[text])
+    return ctx
+
+
+async def _collect(brain: BrainAgent, ctx: llm.ChatContext) -> list[str]:
+    return [chunk async for chunk in brain.llm_node(ctx, [], ModelSettings())]
+
+
+def test_brain_agent_calls_turn_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> object:
+            return {"reply": "Link sent on WhatsApp. Goodbye!", "hangup": True}
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            captured["kwargs"] = kwargs
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self, url: str, *, headers: dict[str, str], json: dict[str, Any]
+        ) -> FakeResponse:
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["json"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr("app.voice.agent.httpx.AsyncClient", FakeClient)
+    brain = BrainAgent(thread_id="turf-echo")
+    assert asyncio.run(_collect(brain, _ctx_with("Book football tomorrow"))) == [
+        "Link sent on WhatsApp. Goodbye!"
+    ]
+    assert brain.hangup is True
+    assert captured["url"] == f"{settings.app_base_url.rstrip('/')}/agent/turn"
+    assert captured["headers"] == {"X-Agent-Key": TEST_AGENT_KEY}
+    assert captured["json"] == {"thread_id": "turf-echo", "text": "Book football tomorrow"}
+
+
+def test_brain_agent_falls_back_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self, url: str, *, headers: dict[str, str], json: dict[str, Any]
+        ) -> Any:
+            raise httpx.ConnectError("api down")
+
+    monkeypatch.setattr("app.voice.agent.httpx.AsyncClient", FakeClient)
+    brain = BrainAgent(thread_id="turf-echo")
+    assert asyncio.run(_collect(brain, _ctx_with("hello"))) == [FALLBACK]
+    assert brain.hangup is False
+
+
+def test_brain_agent_turn_cancels_on_barge_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self, url: str, *, headers: dict[str, str], json: dict[str, Any]
+        ) -> Any:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            raise AssertionError("unreachable")
+
+    monkeypatch.setattr("app.voice.agent.httpx.AsyncClient", FakeClient)
+    brain = BrainAgent(thread_id="turf-echo")
+
+    async def run() -> None:
+        gen = brain.llm_node(_ctx_with("hello"), [], ModelSettings())
+        task: asyncio.Task[str] = asyncio.create_task(gen.__anext__())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await gen.aclose()
+
+    asyncio.run(run())
+    assert cancelled.is_set()
+
+
+def test_turn_lock_serializes_overlapping_turns_on_one_call() -> None:
+    inside = 0
+    max_inside = 0
+    guard = threading.Lock()
+
+    def same_call() -> None:
+        nonlocal inside, max_inside
+        with agent_brain.turn_lock("call-1"):
+            with guard:
+                inside += 1
+                max_inside = max(max_inside, inside)
+            time.sleep(0.02)
+            with guard:
+                inside -= 1
+
+    threads = [threading.Thread(target=same_call) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert max_inside == 1
+    assert agent_brain._turn_locks == {}
+
+
+def test_turn_lock_does_not_block_different_calls() -> None:
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release_first = threading.Event()
+
+    def call_one() -> None:
+        with agent_brain.turn_lock("call-1"):
+            first_entered.set()
+            release_first.wait(timeout=5)
+
+    def call_two() -> None:
+        assert first_entered.wait(timeout=5)
+        with agent_brain.turn_lock("call-2"):
+            second_entered.set()
+
+    t1 = threading.Thread(target=call_one)
+    t2 = threading.Thread(target=call_two)
+    t1.start()
+    t2.start()
+    assert second_entered.wait(timeout=5)
+    release_first.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert agent_brain._turn_locks == {}
+
+
+def test_caller_language_maps_detected_codes_to_voice_languages() -> None:
+    assert caller_language("hi-IN", "en-IN") == "hi-IN"
+    assert caller_language("hi", "en-IN") == "hi-IN"
+    assert caller_language("en-IN", "hi-IN") == "en-IN"
+    assert caller_language("en-US", "en-US") == "en-US"
+    assert caller_language("ta-IN", "en-IN") is None
+    assert caller_language(None, "en-IN") is None
+
+
+def test_set_tts_language_keeps_voice_and_model() -> None:
+    captured: dict[str, object] = {}
+
+    class FakeTTS:
+        def update_options(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    voice_preview.set_tts_language(FakeTTS(), "Kore", "hi-IN")  # type: ignore[arg-type]
+    assert captured == {
+        "language": "hi-IN",
+        "voice_name": "Kore",
+        "model_name": voice_preview.DEFAULT_TTS_MODEL,
+    }
+
+
+def test_agent_turn_translates_reply_into_the_callers_language(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, str | None]] = []
+
+    class FakeSupervisor:
+        def get_state(self, config: dict[str, Any]) -> SimpleNamespace:
+            return SimpleNamespace(values={})
+
+    def fake_localize(text: str, language: str | None) -> str:
+        seen.append((text, language))
+        return "नमस्ते" if language == "hi-IN" else text
+
+    monkeypatch.setattr(agent_brain, "get_supervisor", lambda: FakeSupervisor())
+    monkeypatch.setattr(agent_brain, "run_turn", lambda *a, **k: ("Hello", []))
+    monkeypatch.setattr(agent_brain, "localize_reply", fake_localize)
+    headers = {"X-Agent-Key": TEST_AGENT_KEY}
+
+    hindi = client.post(
+        "/agent/turn",
+        json={"thread_id": "t1", "text": "hi", "language": "hi-IN"},
+        headers=headers,
+    )
+    plain = client.post("/agent/turn", json={"thread_id": "t1", "text": "hi"}, headers=headers)
+
+    assert hindi.json()["reply"] == "नमस्ते"
+    assert plain.json()["reply"] == "Hello"
+    assert seen == [("Hello", "hi-IN"), ("Hello", None)]
+
+
+def test_brain_agent_sends_the_callers_language(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> object:
+            return {"reply": "ठीक है", "hangup": False}
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self, url: str, *, headers: dict[str, str], json: dict[str, Any]
+        ) -> FakeResponse:
+            captured["json"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr("app.voice.agent.httpx.AsyncClient", FakeClient)
+    brain = BrainAgent(thread_id="turf-echo")
+    brain.language = "hi-IN"
+    asyncio.run(_collect(brain, _ctx_with("cricket khelna hai")))
+    assert captured["json"] == {
+        "thread_id": "turf-echo",
+        "text": "cricket khelna hai",
+        "language": "hi-IN",
+    }

@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.core.db import SessionLocal, engine
 from app.db.models import AgentConfig, Facility, FacilityKind, FacilitySport, Sport
+from app.services.agent_config import DEFAULT_LANGUAGE, DEFAULT_VOICE_ID
 
 OPEN_HOURS = {day: "06:00-23:00" for day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun")}
 SPORTS = {
@@ -73,8 +74,12 @@ async def seed() -> None:
             )
             .on_conflict_do_nothing(index_elements=["facility_id", "sport_id"])
         )
+        # Pass the defaults explicitly: the column's own default is a stale Sarvam voice that
+        # the worker rejects, which would make it ignore the admin's language setting too.
         await session.execute(
-            insert(AgentConfig).values(id=1).on_conflict_do_nothing(index_elements=["id"])
+            insert(AgentConfig)
+            .values(id=1, voice_id=DEFAULT_VOICE_ID, language=DEFAULT_LANGUAGE)
+            .on_conflict_do_nothing(index_elements=["id"])
         )
 
 

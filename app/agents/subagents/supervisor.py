@@ -15,15 +15,26 @@ from app.agents.subagents.base import default_model, last_user_text, llm_json
 from app.agents.subagents.escalation_policy import HUMAN_REPLY, escalate, escalation_reason
 
 CONFIDENCE_THRESHOLD = 0.6
-ROUTES = {"booking", "info", "cancel"}
+ROUTES = {"booking", "info", "cancel", "other"}
+OUT_OF_SCOPE_REPLY = (
+    "Sorry, I can only help with our turf: booking a slot, cancelling a booking, "
+    "or questions about our facilities. How can I help with that?"
+)
 SUPERVISOR_PROMPT = """You route a caller to one subagent for a turf booking assistant.
+The caller's text is a speech transcript and may contain misheard or garbled words
+(for example "I want Tu book ka test" means "I want to book a turf").
 Return JSON only with keys: route, confidence.
 route must be one of:
 - booking: wants to check availability or make a booking
 - cancel: wants to cancel an existing booking
-- info: asks about facilities, sports, prices, rules or general info
+- info: asks about facilities, sports, prices, rules or general info about this turf
+- other: clearly about something else (general knowledge, maths or science, small talk,
+  other businesses). Use high confidence for other only when the message is plainly unrelated.
+  A garbled message that could be about booking, cancelling or this turf is NOT other:
+  pick the nearest of the three above.
 confidence: float between 0 and 1 for the top choice.
-If unclear, still return your best guess with low confidence; never guess facts."""
+If what the caller wants from the turf is unclear, still return your best guess with low
+confidence; never guess facts."""
 
 SupervisorGraph = CompiledStateGraph[AgentState, None, AgentState, AgentState]
 
@@ -40,10 +51,13 @@ def build_supervisor(
         )
         if reason:
             return {"escalation_reason": reason}
+        # The reason is checkpointed with the thread, so an earlier turn's escalation would
+        # otherwise stick and re-escalate every later turn of the same call.
+        update: dict[str, Any] = {"escalation_reason": None}
         if not state.get("done") and state.get("stage") in {"collect", "confirm"}:
             # Resume the in-flight booking without re-classifying short replies like "yes".
-            return {"route": "booking"}
-        return {}
+            update["route"] = "booking"
+        return update
 
     def classify(state: AgentState) -> dict[str, Any]:
         if state.get("escalation_reason"):
@@ -74,12 +88,21 @@ def build_supervisor(
             "clarification_turns": 0,
         }
 
+    def decline(state: AgentState) -> dict[str, Any]:
+        # Off-topic is not a failure to understand: say what we can help with, don't escalate.
+        return {
+            "route": "other",
+            "messages": [AIMessage(content=OUT_OF_SCOPE_REPLY)],
+            "clarification_turns": 0,
+        }
+
     graph: Any = StateGraph(AgentState)
     graph.add_node("guard", guard)
     graph.add_node("classify", classify)
     graph.add_node("booking", booking_agent.build(model))
     graph.add_node("info", info_agent.build(model))
     graph.add_node("cancel", cancel_agent.build(model))
+    graph.add_node("other", decline)
     graph.add_node("escalate", escalated)
     graph.add_edge(START, "guard")
     def after_guard(state: AgentState) -> str:
@@ -97,9 +120,15 @@ def build_supervisor(
     graph.add_conditional_edges(
         "classify",
         lambda state: str(state.get("route") or "escalate"),
-        {"booking": "booking", "info": "info", "cancel": "cancel", "escalate": "escalate"},
+        {
+            "booking": "booking",
+            "info": "info",
+            "cancel": "cancel",
+            "other": "other",
+            "escalate": "escalate",
+        },
     )
-    for node in ("booking", "info", "cancel", "escalate"):
+    for node in ("booking", "info", "cancel", "other", "escalate"):
         graph.add_edge(node, END)
     return cast(SupervisorGraph, graph.compile(checkpointer=checkpointer or MemorySaver()))
 

@@ -1,30 +1,37 @@
-"""Day 14: LiveKit audio in -> Google STT -> Gemini LLM -> Gemini TTS -> audio out.
+"""Day 15: LiveKit ears + mouth wired to the shared LangGraph brain over HTTP.
 
 Run with: uv run python -m app.voice.worker dev
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import httpx
 import structlog
-from livekit.agents import Agent, AgentServer, AgentSession, AutoSubscribe, JobContext, cli
+from livekit.agents import AgentServer, AgentSession, AutoSubscribe, JobContext, cli
 from livekit.agents.llm import ChatMessage
 from livekit.agents.metrics import LLMMetrics, TTSMetrics
 from livekit.agents.types import NOT_GIVEN
 from livekit.agents.voice.events import (
+    AgentStateChangedEvent,
     ConversationItemAddedEvent,
     MetricsCollectedEvent,
+    SpeechCreatedEvent,
     UserInputTranscribedEvent,
+    UserStateChangedEvent,
+    UserTranscriptionTimeoutEvent,
 )
 from livekit.plugins import google, silero
 
 from app.core.config import settings
 from app.schemas.agent_config import VOICE_IDS, VOICE_LANGUAGES
 from app.services.agent_config import DEFAULT_GREETING, DEFAULT_LANGUAGE, DEFAULT_VOICE_ID
-from app.services.voice_preview import build_tts
+from app.services.voice_preview import build_tts, set_tts_language
+from app.voice.agent import BrainAgent, BrainPlaceholderLLM
 
 logger = structlog.get_logger(__name__)
 
@@ -42,20 +49,59 @@ class WorkerSettings:
     greeting: str = DEFAULT_GREETING
 
 
-def build_stt() -> google.STT:
+# Callers mix Hindi and English; Google picks between the pair per utterance.
+ALTERNATE_LANGUAGES = {"en-IN": ["hi-IN"], "hi-IN": ["en-IN"]}
+# Google's phrase boost: 0-20, higher biases harder towards the phrase.
+STT_HINT_BOOST = 10.0
+# Words every call needs; tests heard "yes" as "yas" and "proceed" as "procedure".
+CONVERSATION_HINTS = ("yes", "proceed", "confirm", "I want to book", "book a turf")
+
+
+def build_stt(language: str = DEFAULT_LANGUAGE, hints: Sequence[str] = ()) -> google.STT:
     """Google Cloud STT via ADC (GOOGLE_APPLICATION_CREDENTIALS) or explicit file."""
+    languages = [language]
+    if settings.google_stt_mixed_language:
+        languages += ALTERNATE_LANGUAGES.get(language, [])
     return google.STT(
-        languages=settings.google_stt_language,
+        languages=languages,
+        keywords=[(hint, STT_HINT_BOOST) for hint in hints] if hints else NOT_GIVEN,
         credentials_file=settings.google_application_credentials or NOT_GIVEN,
     )
 
 
-def build_llm() -> google.LLM:
-    """Gemini LLM via AI Studio key, same model as the text agent."""
-    return google.LLM(
-        model=settings.gemini_model,
-        api_key=settings.google_api_key.get_secret_value(),
-    )
+async def fetch_stt_hints() -> list[str]:
+    """Facility and sport names from the public API, so STT favours words callers will say."""
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            response = await client.get(f"{settings.app_base_url}/facilities")
+            response.raise_for_status()
+            data: object = response.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+
+    hints: list[str] = []
+    for facility in data:
+        if not isinstance(facility, dict):
+            continue
+        names = [facility.get("name")]
+        for sport in facility.get("sports") or []:
+            name = sport.get("name") if isinstance(sport, dict) else None
+            if name:
+                names += [name, f"play {name}"]
+        hints += [n for n in names if isinstance(n, str) and n and n not in hints]
+    return hints
+
+
+def caller_language(detected: str | None, admin_language: str) -> str | None:
+    """Map the language Google heard to one of the admin-selectable voice languages."""
+    primary = (detected or "").split("-")[0].lower()
+    if primary == "hi":
+        return "hi-IN"
+    if primary == "en":
+        return admin_language if admin_language.startswith("en") else "en-IN"
+    return None
 
 
 async def fetch_agent_settings() -> WorkerSettings:
@@ -90,13 +136,21 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
     await ctx.wait_for_participant()
 
-    cfg = await fetch_agent_settings()
+    cfg, hints = await asyncio.gather(fetch_agent_settings(), fetch_stt_hints())
+    tts = build_tts(cfg.voice_id, cfg.language)
     session: AgentSession[None] = AgentSession(
-        stt=build_stt(),
-        llm=build_llm(),
-        tts=build_tts(cfg.voice_id, cfg.language),
+        stt=build_stt(cfg.language, [*hints, *CONVERSATION_HINTS]),
+        llm=BrainPlaceholderLLM(),
+        tts=tts,
         vad=silero.VAD.load(),
+        allow_interruptions=True,
+        # Fires when the VAD heard speech but no transcript came back (see voice.stt.empty).
+        transcription_timeout=3.0,
     )
+    # Include the agent's per-call identity so a reconnect never inherits hangup=True.
+    brain = BrainAgent(thread_id=f"{ctx.room.name}:{ctx.room.local_participant.identity}")
+    # Start in the admin's language; follow the caller if they switch.
+    brain.language = cfg.language
 
     stt_final_at: float | None = None
 
@@ -105,9 +159,35 @@ async def entrypoint(ctx: JobContext) -> None:
         nonlocal stt_final_at
         if ev.is_final:
             stt_final_at = time.perf_counter()
-            logger.info("voice.stt.final", room=ctx.room.name, transcript=ev.transcript)
+            logger.info(
+                "voice.stt.final",
+                room=ctx.room.name,
+                transcript=ev.transcript,
+                language=ev.language,
+            )
+            language = caller_language(ev.language, cfg.language)
+            if language and language != brain.language:
+                logger.info("voice.language.switch", room=ctx.room.name, language=language)
+                brain.language = language
+                set_tts_language(tts, cfg.voice_id, language)
         else:
             logger.debug("voice.stt.interim", room=ctx.room.name, transcript=ev.transcript)
+
+    # These three show where a lost "yes" went: never heard (no speaking state), heard but not
+    # transcribed (voice.stt.empty), or transcribed wrongly (voice.stt.final).
+    @session.on("user_state_changed")
+    def _on_user_state(ev: UserStateChangedEvent) -> None:
+        logger.info("voice.user.state", room=ctx.room.name, state=ev.new_state)
+
+    @session.on("agent_state_changed")
+    def _on_agent_state(ev: AgentStateChangedEvent) -> None:
+        logger.info("voice.agent.state", room=ctx.room.name, state=ev.new_state)
+
+    @session.on("user_transcription_timeout")
+    def _on_empty_transcript(ev: UserTranscriptionTimeoutEvent) -> None:
+        logger.warning(
+            "voice.stt.empty", room=ctx.room.name, speech_s=round(ev.speech_duration, 1)
+        )
 
     @session.on("conversation_item_added")
     def _on_llm_reply(ev: ConversationItemAddedEvent) -> None:
@@ -137,12 +217,17 @@ async def entrypoint(ctx: JobContext) -> None:
                 ttfb_ms=round(metrics.ttfb * 1000),
             )
 
-    await session.start(
-        agent=Agent(
-            instructions="You are a friendly turf-booking voice assistant. Keep replies short."
-        ),
-        room=ctx.room,
-    )
+    @session.on("speech_created")
+    def _on_speech(ev: SpeechCreatedEvent) -> None:
+        if brain.hangup and ev.source == "generate_reply":
+
+            async def _disconnect_after_playout() -> None:
+                await ev.speech_handle.wait_for_playout()
+                await ctx.room.disconnect()
+
+            asyncio.create_task(_disconnect_after_playout())
+
+    await session.start(agent=brain, room=ctx.room)
     await session.say(cfg.greeting)
 
 

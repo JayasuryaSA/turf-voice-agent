@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -91,7 +92,10 @@ async def approve_refund(
         client = _refund_client(refund_client)
         # Idempotent on Razorpay side when retried with same context? We guard by our DB state;
         # only pending_admin triggers a refund call.
-        client.refund(payment.razorpay_payment_id, {"amount": payment.amount_paise})
+        # The SDK does blocking HTTP; a worker thread keeps the event loop free for other calls.
+        await asyncio.to_thread(
+            client.refund, payment.razorpay_payment_id, {"amount": payment.amount_paise}
+        )
 
         payment.status = PaymentStatus.REFUNDED
         refund.status = RefundStatus.APPROVED

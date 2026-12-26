@@ -41,6 +41,16 @@ def last_user_text(messages: list[AnyMessage]) -> str:
     return ""
 
 
+def _used_tools_this_turn(messages: list[AnyMessage]) -> bool:
+    """True if a tool already ran since the caller's latest message."""
+    for msg in reversed(messages):
+        if isinstance(msg, HumanMessage):
+            return False
+        if isinstance(msg, ToolMessage):
+            return True
+    return False
+
+
 def llm_json(model: Any, system: str, messages: list[AnyMessage]) -> dict[str, Any]:  # noqa: ANN401
     response = model.invoke([SystemMessage(content=system), *messages])
     content = response.content
@@ -90,7 +100,8 @@ def build_subagent(
         if reason:
             return {"escalation_reason": reason}
         response = llm.invoke([SystemMessage(content=system), *messages])
-        if getattr(response, "tool_calls", None):
+        if getattr(response, "tool_calls", None) or _used_tools_this_turn(messages):
+            # Calling a tool, or answering from tool results, is progress, not a clarification.
             return {"messages": [response], "clarification_turns": 0, "needs_clarification": False}
         return {
             "messages": [response],

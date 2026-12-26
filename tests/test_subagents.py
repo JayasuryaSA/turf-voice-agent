@@ -9,7 +9,7 @@ from langchain_core.tools import ToolException
 from app.agents import tools
 from app.agents.subagents import booking_agent, cancel_agent, info_agent
 from app.agents.subagents.escalation_policy import HUMAN_REPLY, wants_human
-from app.agents.subagents.supervisor import build_supervisor, run_turn
+from app.agents.subagents.supervisor import OUT_OF_SCOPE_REPLY, build_supervisor, run_turn
 
 ROUTER = "You route a caller"
 BOOKING = ("You collect booking details", "confirm a booking before holding it")
@@ -85,9 +85,8 @@ def _stub_tools(
         "func",
         fake("search_turf_info", {"status": "not_indexed", "message": "KB not wired yet"}),
     )
-    monkeypatch.setattr(
-        tools.list_facilities_and_sports, "func", fake("list_facilities_and_sports", [])
-    )
+    # Not recorded in `calls`: booking tests assert only the booking-changing tool calls.
+    monkeypatch.setattr(tools.list_facilities_and_sports, "func", lambda **_: [])
     monkeypatch.setattr(tools.escalate_to_human, "func", escalate_run)
 
 
@@ -316,6 +315,34 @@ def test_low_confidence_escalates_directly(monkeypatch: Any) -> None:  # noqa: A
     assert calls == []
 
 
+def test_off_topic_question_is_declined_not_escalated(monkeypatch: Any) -> None:  # noqa: ANN401
+    calls: list[tuple[str, dict[str, Any]]] = []
+    escalations: list[dict[str, Any]] = []
+    _stub_tools(monkeypatch, calls, escalations=escalations)
+    model = FakeModel(
+        {
+            ROUTER: [
+                AIMessage(content='{"route": "other", "confidence": 0.95}'),
+                AIMessage(content='{"route": "info", "confidence": 0.9}'),
+            ],
+            INFO: [AIMessage(content="We have a main ground and Court 1.")],
+        }
+    )
+    agent = build_supervisor(model=model)
+    reply, messages = run_turn(agent, [], "What is Ohm's law?")
+
+    assert reply == OUT_OF_SCOPE_REPLY
+    assert escalations == []
+    assert calls == []
+
+    # The next on-topic question is handled normally; nothing sticks from the decline.
+    reply, _ = run_turn(agent, messages, "What facilities do you have?")
+    state = dict(agent.get_state({"configurable": {"thread_id": "cli"}}).values)
+    assert reply == "We have a main ground and Court 1."
+    assert state["route"] == "info"
+    assert escalations == []
+
+
 def test_three_clarifications_auto_escalate(monkeypatch: Any) -> None:  # noqa: ANN401
     calls: list[tuple[str, dict[str, Any]]] = []
     escalations: list[dict[str, Any]] = []
@@ -377,3 +404,98 @@ def test_non_recoverable_tool_error_auto_escalates(monkeypatch: Any) -> None:  #
     assert state["escalation_reason"] == "tool_execution_error"
     assert escalations[0]["reason"] == "tool_execution_error"
     assert reply == HUMAN_REPLY
+
+
+def test_escalation_does_not_stick_to_later_turns(monkeypatch: Any) -> None:  # noqa: ANN401
+    """The reason is checkpointed, so a later normal turn must not re-escalate."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    escalations: list[dict[str, Any]] = []
+    _stub_tools(monkeypatch, calls, escalations=escalations)
+    model = FakeModel(
+        {
+            ROUTER: [AIMessage(content='{"route": "info", "confidence": 0.9}')],
+            INFO: [AIMessage(content="We have a main ground and Court 1.")],
+        }
+    )
+    agent = build_supervisor(model=model)
+    reply, messages = run_turn(agent, [], "I want to talk to a human")
+    assert reply == HUMAN_REPLY
+
+    reply, _ = run_turn(agent, messages, "What facilities do you have?")
+    state = dict(agent.get_state({"configurable": {"thread_id": "cli"}}).values)
+
+    assert reply == "We have a main ground and Court 1."
+    assert state["route"] == "info"
+    assert state["escalation_reason"] is None
+    assert len(escalations) == 1
+
+
+def test_booking_progress_does_not_count_as_clarification(monkeypatch: Any) -> None:  # noqa: ANN401
+    """A caller who gives one new detail per turn is cooperating, not stalling."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    escalations: list[dict[str, Any]] = []
+    _stub_tools(monkeypatch, calls, escalations=escalations)
+    empty: dict[str, Any] = dict.fromkeys(
+        ("facility_slug", "sport_slug", "day", "start_at", "caller_name", "caller_phone")
+    )
+    steps = [
+        {"facility_slug": "main-ground", "sport_slug": "cricket"},
+        {"day": "2030-01-07", "start_at": "2030-01-07T19:00:00+05:30"},
+        {"caller_name": "Surya"},
+        {"caller_phone": "6381695683"},
+    ]
+    known: dict[str, Any] = {}
+    scripts: list[AIMessage] = []
+    for step in steps:
+        known |= step
+        scripts.append(AIMessage(content=json.dumps({**empty, **known, "reply": "What else?"})))
+    model = FakeModel(
+        {
+            ROUTER: [AIMessage(content='{"route": "booking", "confidence": 0.9}')],
+            BOOKING: scripts,
+        }
+    )
+    agent = build_supervisor(model=model)
+    messages: list[dict[str, str]] = []
+    for text in ("book cricket", "tomorrow 7pm", "my name is Surya", "6381695683"):
+        reply, messages = run_turn(agent, messages, text)
+    state = dict(agent.get_state({"configurable": {"thread_id": "cli"}}).values)
+
+    assert "Please confirm" in reply
+    assert state["escalation_reason"] is None
+    assert escalations == []
+
+
+def test_answers_from_tools_do_not_count_as_clarifications(monkeypatch: Any) -> None:  # noqa: ANN401
+    """A turn answered from a tool result is progress; only tool-less replies are clarifications."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    escalations: list[dict[str, Any]] = []
+    _stub_tools(monkeypatch, calls, escalations=escalations)
+
+    def search(call_id: str) -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[_call("search_turf_info", {"query": "facilities"}, call_id)],
+        )
+
+    model = FakeModel(
+        {
+            ROUTER: [AIMessage(content='{"route": "info", "confidence": 0.9}') for _ in range(3)],
+            INFO: [
+                search("c1"),
+                AIMessage(content="Main ground and Court 1."),
+                AIMessage(content="Sorry, could you say that again?"),
+                search("c2"),
+                AIMessage(content="Court 1 is for badminton."),
+            ],
+        }
+    )
+    agent = build_supervisor(model=model)
+    messages: list[dict[str, str]] = []
+    for text in ("What facilities do you have?", "hmm what", "Which court is for badminton?"):
+        reply, messages = run_turn(agent, messages, text)
+    state = dict(agent.get_state({"configurable": {"thread_id": "cli"}}).values)
+
+    assert reply == "Court 1 is for badminton."
+    assert state["escalation_reason"] is None
+    assert escalations == []

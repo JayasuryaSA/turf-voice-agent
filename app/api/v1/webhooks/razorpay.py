@@ -11,16 +11,39 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
 from app.core.errors import AppError
+from app.db.models import Booking
 from app.services import whatsapp
 from app.services.payments import (
+    LATE_PAYMENT_CODES,
     capture_payment_and_confirm,
     parse_webhook,
+    refund_late_payment,
     verify_webhook_signature,
 )
-from app.services.telegram import send_booking_confirmed
+from app.services.slots import format_slot
+from app.services.telegram import send_booking_confirmed, send_late_payment_refunded
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 log = logging.getLogger(__name__)
+
+
+async def _tell_caller_refunded(booking: Booking) -> None:
+    try:
+        if whatsapp.configured():
+            await whatsapp.send_text(
+                phone=booking.caller_phone,
+                text=(
+                    "Sorry, your payment reached us after your slot hold expired, so the booking "
+                    f"could not be confirmed. We have refunded INR {booking.amount_paise / 100:.2f}"
+                    " in full; it can take a few working days to show in your account. "
+                    "Please call again to book a new slot."
+                ),
+            )
+        else:
+            await send_late_payment_refunded(booking=booking)
+    except Exception:
+        # The refund is already done; the notice is best-effort.
+        log.warning("late payment refund notice failed", extra={"booking_id": str(booking.id)})
 
 
 @router.post("/razorpay", summary="Razorpay payment webhook")
@@ -41,13 +64,28 @@ async def razorpay_webhook(
         raise AppError(400, "Webhook body must be a JSON object", "invalid_webhook_payload")
 
     link_id, razorpay_payment_id, amount_paise, raw = parse_webhook(payload)
-    booking = await capture_payment_and_confirm(
-        session,
-        link_id=link_id,
-        razorpay_payment_id=razorpay_payment_id,
-        amount_paise=amount_paise,
-        webhook_payload=raw,
-    )
+    try:
+        booking = await capture_payment_and_confirm(
+            session,
+            link_id=link_id,
+            razorpay_payment_id=razorpay_payment_id,
+            amount_paise=amount_paise,
+            webhook_payload=raw,
+        )
+    except AppError as exc:
+        if exc.code not in LATE_PAYMENT_CODES:
+            raise
+        # The money arrived but the booking can't be honoured: give it back.
+        booking, refunded_now = await refund_late_payment(
+            session,
+            link_id=link_id,
+            razorpay_payment_id=razorpay_payment_id,
+            amount_paise=amount_paise,
+            webhook_payload=raw,
+        )
+        if refunded_now:  # webhook replays must not message the caller again
+            await _tell_caller_refunded(booking)
+        return {"ok": True, "booking_id": str(booking.id), "status": "refunded"}
     try:
         if whatsapp.configured():
             await whatsapp.send_text(
@@ -55,7 +93,7 @@ async def razorpay_webhook(
                 text=(
                     "Booking confirmed ✅\n"
                     f"Booking: {booking.id}\n"
-                    f"Slot: {booking.slot_start_at.isoformat()}\n"
+                    f"Slot: {format_slot(booking.slot_start_at)}\n"
                     f"Amount: INR {booking.amount_paise / 100:.2f}"
                 ),
             )

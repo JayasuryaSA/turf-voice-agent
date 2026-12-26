@@ -6,7 +6,7 @@ from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
 Intent = Literal["book", "cancel", "info", "escalate", "unknown"]
-Route = Literal["booking", "info", "cancel", "escalate"]
+Route = Literal["booking", "info", "cancel", "other", "escalate"]
 Stage = Literal["greet", "collect", "confirm", "hold", "payment", "cancel", "info", "close"]
 
 

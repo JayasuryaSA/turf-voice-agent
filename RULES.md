@@ -35,7 +35,7 @@ Use this shape (keep it under one screen):
 > - `path/two.py` — what it does
 > - …
 >
-> **Legacy I'll read first:** only on voice days (12–14, optionally 16). Write "none" on every other day.
+> **Legacy I'll read first:** none. (Day 18, Exotel/SIP, may optionally glance at the Twilio legacy; the voice stack is Gemini-only, so voice days read no legacy.)
 >
 > **What's NOT in scope today:** things that could look in-scope but aren't — call them out so we don't drift.
 >
@@ -98,7 +98,7 @@ Then let the user run it, and check the result together. Run it yourself only if
 - **LiveKit worker is stateless.** All state goes to Postgres or Redis. A worker crash loses no booking.
 - **Tool calls from the voice agent are HTTP calls** to `app/api/v1/*`. Not SQLAlchemy, not in-process imports of services.
 - **Interim transcripts are for turn-taking only** — never trigger a tool call. Act on `final=True` transcripts.
-- **TTS chunking:** send to TTS at punctuation boundaries with a minimum length (~40 chars). Don't wait for the whole LLM response. See `backend/utils/tts-chunker.js` for the heuristic.
+- **TTS chunking:** send to TTS at punctuation boundaries with a minimum length (~40 chars). Don't wait for the whole LLM response.
 - **Barge-in:** if the user starts speaking while the agent is talking, cancel the current TTS stream and the in-flight LLM call. LiveKit handles cancellation if you wire it right.
 - **Latency budget:** aim for p95 under 1.2s from STT-final to first TTS byte. If a tool call pushes it past 2s, the tool needs to be made faster or pre-fetched.
 
@@ -106,9 +106,9 @@ Then let the user run it, and check the result together. Run it yourself only if
 
 ## When to read the legacy Node code
 
-- **Legacy is only for the voice pipeline.** Days 12–14 (Sarvam STT, Sarvam TTS + chunking, Gemini streaming) read specific files in `D:\Office-2.0\backend\services\sarvam\` and `services\gemini-live\` and `utils\tts-chunker.js` to understand the *stages* (VAD → STT → LLM → TTS). Read the stages, write Python idiomatically. Never port line-by-line.
-- **For every other day (data model, booking engine, payments, Telegram, RAG, frontend, deploy) do not read legacy.** Build from the day's description in `ROADMAP.md` and the Python ecosystem's conventions. The Node models (Mongoose / Prisma JS) don't fit SQLAlchemy / Pydantic design cleanly, and copying their shape produces worse Python.
-- Day 16 (telephony): the Twilio legacy is optional context only — we're using LiveKit SIP, not media-streams. Skip unless LiveKit docs leave a question open.
+- **Don't read legacy for the voice pipeline.** The stack is Gemini/Google only (LiveKit Google plugin for STT + TTS, Gemini for the brain); Sarvam is not used. Build voice days (12–15) from the LiveKit and Gemini docs and `ROADMAP.md`.
+- **Don't read legacy on any other day either** (data model, booking engine, payments, Telegram, RAG, frontend, deploy). Build from the day's description in `ROADMAP.md` and the Python ecosystem's conventions. The Node models (Mongoose / Prisma JS) don't fit SQLAlchemy / Pydantic design cleanly, and copying their shape produces worse Python.
+- Day 18 (telephony): the Twilio legacy is optional context only — we're using LiveKit SIP, not media-streams. Skip unless LiveKit docs leave a question open.
 - When the Python ecosystem does something better (LiveKit SIP vs Twilio media-streams, LangGraph vs ad-hoc state machines), take the better path — don't preserve a legacy quirk.
 
 ---
@@ -124,4 +124,4 @@ Then let the user run it, and check the result together. Run it yourself only if
 ## Rename / rebrand
 
 - Pick your API-key prefix once (legacy used `ic_`). Document it in `README.md`.
-- Env-var prefix: `APP_` for ours, and the vendor name for others (`RAZORPAY_`, `TELEGRAM_`, `SARVAM_`, `GOOGLE_`, `LIVEKIT_`, `TWILIO_`). Never leak legacy brand strings.
+- Env-var prefix: `APP_` for ours, and the vendor name for others (`RAZORPAY_`, `TELEGRAM_`, `GOOGLE_`, `LIVEKIT_`, `TWILIO_`). Never leak legacy brand strings.

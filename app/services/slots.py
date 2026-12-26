@@ -21,6 +21,13 @@ from app.db.models import Booking, BookingStatus, Facility, FacilitySport, Slot,
 LOCAL_TZ = timezone(timedelta(hours=5, minutes=30))
 
 
+def format_slot(start_at: datetime) -> str:
+    """A slot start the way a caller reads it, in local time: "Sunday 27 December, 4 PM"."""
+    local = start_at.astimezone(LOCAL_TZ)
+    clock = local.strftime("%I:%M %p" if local.minute else "%I %p").lstrip("0")
+    return f"{local:%A} {local.day} {local:%B}, {clock}"
+
+
 @dataclass(slots=True)
 class SlotOffer:
     start_at: datetime
