@@ -30,11 +30,15 @@ class TurnRequest(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     # BCP-47 code the caller is speaking (e.g. "hi-IN"); the reply is translated into it.
     language: str | None = Field(default=None, max_length=16)
+    # The caller's number from the phone call's caller ID; prefilled so the agent never asks.
+    caller_phone: str | None = Field(default=None, max_length=20)
 
 
 class TurnReply(BaseModel):
     reply: str
     hangup: bool = False
+    # The reply asks the caller to confirm a booking; the next thing heard is probably "yes".
+    confirming: bool = False
 
 
 def get_supervisor() -> SupervisorGraph:
@@ -72,10 +76,18 @@ def agent_turn(payload: TurnRequest) -> TurnReply:
     started = time.perf_counter()
     with turn_lock(payload.thread_id):
         supervisor = get_supervisor()
-        reply, _ = run_turn(supervisor, [], payload.text, thread_id=payload.thread_id)
+        reply, _ = run_turn(
+            supervisor,
+            [],
+            payload.text,
+            thread_id=payload.thread_id,
+            caller_phone=payload.caller_phone,
+        )
         state = supervisor.get_state({"configurable": {"thread_id": payload.thread_id}})
     brain_ms = round((time.perf_counter() - started) * 1000)
     hangup = bool(state.values.get("hangup")) if state else False
+    values = state.values if state else {}
+    confirming = values.get("stage") == "confirm" and not values.get("done")
     localized = localize_reply(reply, payload.language)
     logger.info(
         "agent.turn",
@@ -85,4 +97,4 @@ def agent_turn(payload: TurnRequest) -> TurnReply:
         stage=state.values.get("stage") if state else None,
         hangup=hangup,
     )
-    return TurnReply(reply=localized, hangup=hangup)
+    return TurnReply(reply=localized, hangup=hangup, confirming=confirming)

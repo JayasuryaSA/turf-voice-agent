@@ -7,7 +7,8 @@ routers stay open — they expose only read-only, non-personal data.
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Query, status
+import structlog
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
@@ -17,9 +18,22 @@ from app.schemas.booking import BookingOut, CancelRequest, HoldRequest
 from app.schemas.refund import RefundOut
 from app.services import manage
 from app.services.bookings import hold_slot
+from app.services.hitl import record_telegram_message
 from app.services.manage import get_booking, request_cancellation
 
+log = structlog.get_logger(__name__)
 router = APIRouter(prefix="/bookings", tags=["bookings"])
+
+
+async def _notify_admin(refund: RefundRequest, booking: Booking) -> None:
+    try:
+        from app.services.telegram import send_refund_approval
+
+        sent = await send_refund_approval(refund_request=refund, booking=booking)
+        await record_telegram_message(RefundRequest, refund.id, sent.message_id)
+    except Exception:
+        # The refund request is already saved; it stays pending in the admin queue.
+        log.warning("refund telegram failed", refund_id=str(refund.id), exc_info=True)
 
 
 @router.post(
@@ -85,19 +99,12 @@ async def cancel_request(
     booking_id: UUID,
     payload: CancelRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
+    background: BackgroundTasks,
 ) -> RefundRequest:
     refund, booking, created = await request_cancellation(
         session, booking_id=booking_id, reason=payload.reason
     )
     if created:
-        try:
-            from app.services.telegram import send_refund_approval
-
-            sent = await send_refund_approval(refund_request=refund, booking=booking)
-            async with session.begin():
-                refund.telegram_message_id = sent.message_id
-                session.add(refund)
-        except Exception:
-            # Keep the refund request durable; Telegram delivery can be retried later.
-            pass
+        # After the reply: the caller only needs to hear the request went through.
+        background.add_task(_notify_admin, refund, booking)
     return refund

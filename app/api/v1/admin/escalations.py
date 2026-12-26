@@ -3,7 +3,8 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+import structlog
+from fastapi import APIRouter, BackgroundTasks, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db import get_session
@@ -11,12 +12,25 @@ from app.core.security import require_admin
 from app.db.models import EscalationRequest, EscalationStatus
 from app.schemas.escalation import EscalationCreate, EscalationOut, EscalationUpdate
 from app.services import manage
+from app.services.hitl import record_telegram_message
 
+log = structlog.get_logger(__name__)
 router = APIRouter(
     prefix="/admin/escalations",
     tags=["admin-escalations"],
     dependencies=[Depends(require_admin)],
 )
+
+
+async def _notify_admin(escalation: EscalationRequest) -> None:
+    try:
+        from app.services.telegram import send_escalation
+
+        sent = await send_escalation(escalation=escalation)
+        await record_telegram_message(EscalationRequest, escalation.id, sent.message_id)
+    except Exception:
+        # The escalation is already recorded; the admin can still see it in the queue.
+        log.warning("escalation telegram failed", escalation_id=str(escalation.id), exc_info=True)
 
 
 @router.post(
@@ -28,6 +42,7 @@ router = APIRouter(
 async def create_escalation(
     payload: EscalationCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    background: BackgroundTasks,
 ) -> EscalationRequest:
     escalation = await manage.create_escalation(
         session,
@@ -36,16 +51,8 @@ async def create_escalation(
         summary=payload.summary,
         transcript_snippet=payload.transcript_snippet,
     )
-    try:
-        from app.services.telegram import send_escalation
-
-        sent = await send_escalation(escalation=escalation)
-        async with session.begin():
-            escalation.telegram_message_id = sent.message_id
-            session.add(escalation)
-    except Exception:
-        # Escalation stays recorded even if Telegram is down.
-        pass
+    # After the reply: the caller is waiting to hear "a human will reach out", not for Telegram.
+    background.add_task(_notify_admin, escalation)
     return escalation
 
 

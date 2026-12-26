@@ -64,5 +64,13 @@ class Settings(BaseSettings):
     livekit_api_key: SecretStr
     livekit_api_secret: SecretStr
 
+    # Day 18: phone calls. The SIP login protects the inbound trunk (blank until you set it, then
+    # run `python -m app.telephony.livekit_sip`). Our own Exotel number is never the caller.
+    livekit_sip_username: str = ""
+    livekit_sip_password: SecretStr = SecretStr("")
+    exotel_virtual_number: str = ""
+    # Debug only: a folder to save each call's incoming audio to (callers' voices; delete after).
+    voice_debug_audio_dir: str = ""
+
 
 settings = Settings()

@@ -8,9 +8,10 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db import SessionLocal
 from app.core.errors import AppError
 from app.db.models import (
     Booking,
@@ -142,3 +143,16 @@ async def set_escalation_status(
         escalation.status = status
         await session.flush()
         return escalation, True
+
+
+async def record_telegram_message(
+    model: type[EscalationRequest] | type[RefundRequest], row_id: UUID, message_id: int
+) -> None:
+    """Remember which Telegram message belongs to a row.
+
+    Runs after the reply was sent, so the request's own session is gone: it opens its own.
+    """
+    async with SessionLocal() as session, session.begin():
+        await session.execute(
+            update(model).where(model.id == row_id).values(telegram_message_id=message_id)
+        )

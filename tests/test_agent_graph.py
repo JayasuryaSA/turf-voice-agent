@@ -252,7 +252,7 @@ def test_confirm_summary_is_short_and_speakable() -> None:
     }
     assert _spoken_summary(details) == (
         "Please confirm: cricket at main ground on Monday 7 January at 7 PM, for Surya, "
-        "phone 6 3 8 1 6 9 5 6 8 3. Say yes to book, or tell me what to change."
+        "phone 6 3 8 1 6 9 5 6 8 3. Say 'yes book it' to confirm, or tell me what to change."
     )
     assert "7:30 PM" in _spoken_summary({**details, "start_at": "2030-01-07T19:30:00+05:30"})
     # An unparseable time must not crash the turn: fall back to the raw text.
@@ -293,7 +293,7 @@ def test_change_at_confirm_is_applied_and_read_back_by_us(monkeypatch: Any) -> N
 
     assert "at 4:25 PM" in replies[0]
     assert "at 4 PM" in replies[1] and "2030-01-07T" not in replies[1]
-    assert "Say yes to book" in replies[1]
+    assert "Say 'yes book it' to confirm" in replies[1]
     held = next(payload for name, payload in calls if name == "hold_slot")
     assert held["start_at"] == "2030-01-07T16:00:00+05:30"
     assert state["hangup"] is True
@@ -425,3 +425,63 @@ def test_dialog_3_confirm_decline_then_yes(monkeypatch: Any) -> None:
     assert "https://pay.test/link" in replies[2]
     assert state["hangup"] is True
     assert [c[0] for c in calls] == ["check_availability", "hold_slot", "send_payment_link"]
+
+
+def test_caller_id_fills_the_phone_so_it_is_never_asked(monkeypatch: Any) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    _stub_tools(monkeypatch, calls)
+    # The model forgets the phone, as it may: the number must still count as known.
+    model = _book_model(
+        [
+            {
+                "when": "collect booking details",
+                "reply": _collect_reply(
+                    facility_slug="main-ground",
+                    sport_slug="cricket",
+                    day="2030-01-07",
+                    start_at="2030-01-07T19:00:00+05:30",
+                    caller_name="Surya",
+                ),
+            }
+        ]
+    )
+    agent = build_supervisor(model=model)
+    reply, _ = run_turn(
+        agent, [], "cricket at main ground on 7 January 7 PM, I'm Surya",
+        thread_id="test", caller_phone="6381695683",
+    )
+    state = dict(agent.get_state({"configurable": {"thread_id": "test"}}).values)
+
+    assert state["stage"] == "confirm"
+    assert state["caller_phone"] == "6381695683"
+    assert "6 3 8 1 6 9 5 6 8 3" in reply
+
+
+def test_a_number_the_caller_speaks_beats_caller_id(monkeypatch: Any) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    _stub_tools(monkeypatch, calls)
+    known = {"facility_slug": "main-ground", "sport_slug": "cricket", "caller_name": "Surya"}
+    model = _book_model(
+        [
+            # Turn 1: the caller gives another number but no time yet.
+            {
+                "when": "collect booking details",
+                "reply": _collect_reply(**known, caller_phone="9999999999"),
+            },
+            # Turn 2: the model says nothing about the phone; caller ID must not come back.
+            {
+                "when": "collect booking details",
+                "reply": _collect_reply(
+                    **known, day="2030-01-07", start_at="2030-01-07T19:00:00+05:30"
+                ),
+            },
+        ]
+    )
+    agent = build_supervisor(model=model)
+    messages: list[dict[str, str]] = []
+    for text in ("cricket at main ground, I'm Surya, use 9999999999", "7 January at 7 PM"):
+        _, messages = run_turn(agent, messages, text, thread_id="test", caller_phone="6381695683")
+    state = dict(agent.get_state({"configurable": {"thread_id": "test"}}).values)
+
+    assert state["caller_phone"] == "9999999999"
+

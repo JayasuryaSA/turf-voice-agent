@@ -107,10 +107,11 @@ def _spoken_summary(details: dict[str, Any]) -> str:
         slot = f"{details['day']} {details['start_at']}"
     phone = details["caller_phone"]
     digits = " ".join(c for c in phone if c.isdigit()) or phone  # spaced so TTS reads each digit
+    # "yes" alone is short enough that STT was dropping it; two words give it more to lock onto.
     return (
         f"Please confirm: {details['sport_slug'].replace('-', ' ')} at "
         f"{details['facility_slug'].replace('-', ' ')} on {slot}, for {details['caller_name']}, "
-        f"phone {digits}. Say yes to book, or tell me what to change."
+        f"phone {digits}. Say 'yes book it' to confirm, or tell me what to change."
     )
 
 
@@ -133,14 +134,17 @@ def build_booking_agent(model: Any | None = None) -> BookingGraph:  # noqa: ANN4
             messages,
         )
         updates = _merge(data, *REQUIRED_BOOKING)
-        missing = [k for k in REQUIRED_BOOKING if not updates.get(k)]
+        # A detail we already hold (the caller's number from the phone call, say) is not missing
+        # just because the model did not repeat it this turn.
+        have = {**_merge(known, *REQUIRED_BOOKING), **updates}
+        missing = [k for k in REQUIRED_BOOKING if not have.get(k)]
         prior = int(state.get("clarification_turns", 0))
         if not missing:
             return {
                 **updates,
                 "stage": "confirm",
                 "clarification_turns": 0,
-                "messages": [AIMessage(content=_spoken_summary(updates))],
+                "messages": [AIMessage(content=_spoken_summary(have))],
             }
         reply = str(data.get("reply") or "Please share the missing booking details.")
         # Only turns the model could not make sense of count towards the three-in-a-row

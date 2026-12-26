@@ -18,7 +18,7 @@ from app.db.models.knowledge_document import DocumentStatus, KnowledgeDocument
 from app.rag.chunking import chunk_text
 
 log = logging.getLogger(__name__)
-EMBEDDING_MODEL = "models/text-embedding-004"
+EMBEDDING_MODEL = "models/gemini-embedding-2"  # text-embedding-004 was shut down 2026-01-14
 _embeddings: GoogleGenerativeAIEmbeddings | None = None
 
 

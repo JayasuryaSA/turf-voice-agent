@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from jose import jwt
 from livekit.agents import AgentServer, ModelSettings, llm
-from livekit.agents.types import NOT_GIVEN
+from livekit.agents.types import NOT_GIVEN, FlushSentinel
 from livekit.plugins import google
 from pydantic import ValidationError
 
@@ -26,7 +26,14 @@ from app.core.security import create_access_token
 from app.main import app
 from app.schemas.agent_config import VOICE_IDS, AgentSettingsUpdate
 from app.services import voice_preview
-from app.voice.agent import FALLBACK, BrainAgent, BrainPlaceholderLLM, last_user_text
+from app.voice.agent import (
+    ENGLISH_FILLERS,
+    FALLBACK,
+    HINDI_FILLERS,
+    BrainAgent,
+    BrainPlaceholderLLM,
+    last_user_text,
+)
 from app.voice.worker import (
     WorkerSettings,
     build_stt,
@@ -35,6 +42,7 @@ from app.voice.worker import (
     fetch_agent_settings,
     fetch_stt_hints,
     server,
+    stt_languages,
 )
 from scripts.livekit_cli_join import build_join_token
 from tests.conftest import TEST_ADMIN_EMAIL, TEST_AGENT_KEY, TEST_LIVEKIT_API_KEY
@@ -78,8 +86,9 @@ def _captured_stt(
 def test_build_stt_follows_admin_language_and_hears_mixed_speech(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert _captured_stt(monkeypatch, "hi-IN")["languages"] == ["hi-IN", "en-IN"]
-    assert _captured_stt(monkeypatch, "en-IN")["languages"] == ["en-IN", "hi-IN"]
+    # English only for now: Hindi isn't a Google STT alternate.
+    assert _captured_stt(monkeypatch, "hi-IN")["languages"] == ["hi-IN"]
+    assert _captured_stt(monkeypatch, "en-IN")["languages"] == ["en-IN"]
     assert _captured_stt(monkeypatch, "en-US")["languages"] == ["en-US"]
 
 
@@ -311,7 +320,9 @@ def test_agent_turn_delegates_to_shared_brain(monkeypatch: pytest.MonkeyPatch) -
         text: str,
         *,
         thread_id: str,
+        caller_phone: str | None = None,
     ) -> tuple[str, list[dict[str, str]]]:
+        captured["caller_phone"] = caller_phone
         captured["supervisor"] = supervisor
         captured["messages"] = messages
         captured["text"] = text
@@ -327,11 +338,195 @@ def test_agent_turn_delegates_to_shared_brain(monkeypatch: pytest.MonkeyPatch) -
         headers={"X-Agent-Key": TEST_AGENT_KEY},
     )
     assert response.status_code == 200
-    assert response.json() == {"reply": "Payment link sent. Goodbye!", "hangup": True}
+    assert response.json() == {
+        "reply": "Payment link sent. Goodbye!",
+        "hangup": True,
+        "confirming": False,
+    }
     assert captured["text"] == "yes"
     assert captured["thread_id"] == "turf-echo"
     assert captured["messages"] == []
+    assert captured["caller_phone"] is None
     assert captured["config"] == {"configurable": {"thread_id": "turf-echo"}}
+
+
+def test_agent_turn_passes_the_caller_number_to_the_brain(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeSupervisor:
+        def get_state(self, config: dict[str, Any]) -> SimpleNamespace:
+            return SimpleNamespace(values={})
+
+    def fake_run_turn(
+        supervisor: Any,
+        messages: list[Any],
+        text: str,
+        *,
+        thread_id: str,
+        caller_phone: str | None = None,
+    ) -> tuple[str, list[dict[str, str]]]:
+        captured["caller_phone"] = caller_phone
+        return "ok", []
+
+    monkeypatch.setattr(agent_brain, "get_supervisor", lambda: FakeSupervisor())
+    monkeypatch.setattr(agent_brain, "run_turn", fake_run_turn)
+
+    response = client.post(
+        "/agent/turn",
+        json={"thread_id": "t", "text": "hi", "caller_phone": "6381695683"},
+        headers={"X-Agent-Key": TEST_AGENT_KEY},
+    )
+    assert response.status_code == 200
+    assert captured["caller_phone"] == "6381695683"
+
+
+def test_agent_turn_says_when_it_is_asking_for_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeSupervisor:
+        values: dict[str, Any] = {}
+
+        def get_state(self, config: dict[str, Any]) -> SimpleNamespace:
+            return SimpleNamespace(values=self.values)
+
+    monkeypatch.setattr(agent_brain, "get_supervisor", lambda: FakeSupervisor())
+    monkeypatch.setattr(agent_brain, "run_turn", lambda *a, **k: ("Shall I book it?", []))
+
+    def confirming(values: dict[str, Any]) -> bool:
+        FakeSupervisor.values = values
+        response = client.post(
+            "/agent/turn",
+            json={"thread_id": "t", "text": "hi"},
+            headers={"X-Agent-Key": TEST_AGENT_KEY},
+        )
+        assert response.status_code == 200
+        return bool(response.json()["confirming"])
+
+    assert confirming({"stage": "confirm"}) is True
+    assert confirming({"stage": "collect"}) is False
+    assert confirming({"stage": "confirm", "done": True}) is False
+    assert confirming({}) is False
+
+
+def _slow_brain(
+    monkeypatch: pytest.MonkeyPatch, *, delay: float, fail: bool = False
+) -> None:
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            if fail:
+                raise httpx.ConnectError("brain down")
+
+        def json(self) -> object:
+            return {"reply": "You are booked."}
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, *args: object, **kwargs: object) -> FakeResponse:
+            await asyncio.sleep(delay)
+            return FakeResponse()
+
+    monkeypatch.setattr("app.voice.agent.httpx.AsyncClient", FakeClient)
+    monkeypatch.setattr("app.voice.agent.FILLER_AFTER_S", 0.05)
+
+
+def test_a_fast_turn_gets_no_filler(monkeypatch: pytest.MonkeyPatch) -> None:
+    _slow_brain(monkeypatch, delay=0.0)
+    brain = BrainAgent(thread_id="t")
+    assert asyncio.run(_collect(brain, _ctx_with("yes"))) == ["You are booked."]
+
+
+def test_a_slow_turn_says_it_is_checking_before_the_answer_arrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _slow_brain(monkeypatch, delay=0.3)
+    brain = BrainAgent(thread_id="t")
+    first = asyncio.run(_collect(brain, _ctx_with("yes")))
+    second = asyncio.run(_collect(brain, _ctx_with("yes")))
+
+    assert [chunks[-1] for chunks in (first, second)] == ["You are booked."] * 2
+    # A filler, then a flush, then the reply. The flush matters: LiveKit holds a lone sentence
+    # back until more text arrives, so without it the filler would only play with the answer.
+    assert len(first) == 3 and len(second) == 3
+    assert isinstance(first[1], FlushSentinel) and isinstance(second[1], FlushSentinel)
+    # A different phrase next time so it never sounds like a recording.
+    assert first[0] != second[0]
+
+
+def test_the_filler_is_spoken_in_the_callers_language(monkeypatch: pytest.MonkeyPatch) -> None:
+    _slow_brain(monkeypatch, delay=0.3)
+    brain = BrainAgent(thread_id="t")
+    brain.language = "hi-IN"
+    chunks = asyncio.run(_collect(brain, _ctx_with("haan")))
+
+    assert chunks[0] in HINDI_FILLERS
+    brain.language = "ta-IN"  # no phrases for it: fall back to English rather than say nothing
+    assert asyncio.run(_collect(brain, _ctx_with("yes")))[0] in ENGLISH_FILLERS
+
+
+def test_a_slow_turn_that_then_fails_still_ends_with_the_apology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _slow_brain(monkeypatch, delay=0.3, fail=True)
+    chunks = asyncio.run(_collect(BrainAgent(thread_id="t"), _ctx_with("yes")))
+
+    assert chunks[-1] == FALLBACK
+    assert len(chunks) == 3  # filler, flush, apology
+
+
+def test_brain_agent_tells_the_worker_only_when_confirming_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers = iter([True, True, False])
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> object:
+            return {"reply": "ok", "confirming": next(answers)}
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            return None
+
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, *args: object, **kwargs: object) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr("app.voice.agent.httpx.AsyncClient", FakeClient)
+    changes: list[bool] = []
+    brain = BrainAgent(thread_id="t", on_confirming=changes.append)
+    for _ in range(3):
+        asyncio.run(_collect(brain, _ctx_with("yes")))
+
+    # Changing the STT languages restarts its stream, so only do it when the state flips.
+    assert changes == [True, False]
+
+
+def test_stt_hears_us_english_while_confirming_so_a_lone_yes_is_not_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "google_stt_mixed_language", True)
+    assert stt_languages("en-IN") == ["en-IN"]
+    # English only for now; measured on a real call, Google's en-IN model drops a lone "Yes",
+    # so swap to en-US while asking for confirmation.
+    assert stt_languages("en-IN", confirming=True) == ["en-US"]
+    assert stt_languages("en-US", confirming=True) == ["en-US"]
+    monkeypatch.setattr(settings, "google_stt_mixed_language", False)
+    assert stt_languages("en-IN", confirming=True) == ["en-US"]
 
 
 def test_placeholder_llm_keeps_livekit_pipeline_active() -> None:
@@ -355,7 +550,7 @@ def _ctx_with(text: str) -> llm.ChatContext:
     return ctx
 
 
-async def _collect(brain: BrainAgent, ctx: llm.ChatContext) -> list[str]:
+async def _collect(brain: BrainAgent, ctx: llm.ChatContext) -> list[Any]:
     return [chunk async for chunk in brain.llm_node(ctx, [], ModelSettings())]
 
 
@@ -396,6 +591,15 @@ def test_brain_agent_calls_turn_endpoint(monkeypatch: pytest.MonkeyPatch) -> Non
     assert captured["url"] == f"{settings.app_base_url.rstrip('/')}/agent/turn"
     assert captured["headers"] == {"X-Agent-Key": TEST_AGENT_KEY}
     assert captured["json"] == {"thread_id": "turf-echo", "text": "Book football tomorrow"}
+
+    # A phone call also sends the number the caller rang from, so the brain never asks for it.
+    phoned = BrainAgent(thread_id="turf-echo", caller_phone="6381695683")
+    asyncio.run(_collect(phoned, _ctx_with("yes")))
+    assert captured["json"] == {
+        "thread_id": "turf-echo",
+        "text": "yes",
+        "caller_phone": "6381695683",
+    }
 
 
 def test_brain_agent_falls_back_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -450,7 +654,7 @@ def test_brain_agent_turn_cancels_on_barge_in(monkeypatch: pytest.MonkeyPatch) -
 
     async def run() -> None:
         gen = brain.llm_node(_ctx_with("hello"), [], ModelSettings())
-        task: asyncio.Task[str] = asyncio.create_task(gen.__anext__())
+        task: asyncio.Task[str | FlushSentinel] = asyncio.create_task(gen.__anext__())
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -514,12 +718,21 @@ def test_turn_lock_does_not_block_different_calls() -> None:
 
 
 def test_caller_language_maps_detected_codes_to_voice_languages() -> None:
-    assert caller_language("hi-IN", "en-IN") == "hi-IN"
-    assert caller_language("hi", "en-IN") == "hi-IN"
-    assert caller_language("en-IN", "hi-IN") == "en-IN"
-    assert caller_language("en-US", "en-US") == "en-US"
-    assert caller_language("ta-IN", "en-IN") is None
-    assert caller_language(None, "en-IN") is None
+    assert caller_language("hi-IN", "en-IN", "हाँ") == "hi-IN"
+    assert caller_language("hi", "en-IN", "नमस्ते") == "hi-IN"
+    assert caller_language("en-IN", "hi-IN", "yes") == "en-IN"
+    assert caller_language("en-US", "en-US", "yes") == "en-US"
+    assert caller_language("ta-IN", "en-IN", "vanakkam") is None
+    assert caller_language(None, "en-IN", "hello") is None
+
+
+def test_hindi_label_without_hindi_letters_does_not_switch_to_hindi() -> None:
+    # Google sometimes labels an English utterance as hi-IN; the transcript is the truth.
+    assert caller_language("hi-IN", "en-IN", "yes") is None
+    assert caller_language("hi-IN", "en-IN", "ok book it") is None
+    assert caller_language("hi-IN", "en-IN", "") is None
+    # A mix with even one Hindi letter is a real Hindi turn.
+    assert caller_language("hi-IN", "en-IN", "ok हाँ") == "hi-IN"
 
 
 def test_set_tts_language_keeps_voice_and_model() -> None:

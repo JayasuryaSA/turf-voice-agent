@@ -5,14 +5,18 @@ The agent never touches the DB directly. This keeps one brain in one place.
 
 from __future__ import annotations
 
+import time
 from datetime import date
 from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
+import structlog
 from langchain_core.tools import tool
 
 from app.core.config import settings
+
+logger = structlog.get_logger(__name__)
 
 
 def _headers(*, agent: bool = False, idempotency_key: str | None = None) -> dict[str, str]:
@@ -37,6 +41,7 @@ def _request(
     params: dict[str, Any] | None = None,
     json: dict[str, Any] | None = None,
 ) -> dict[str, Any] | list[Any]:
+    started = time.perf_counter()
     try:
         response = httpx.request(
             method,
@@ -48,6 +53,11 @@ def _request(
         )
     except httpx.HTTPError as exc:
         return {"error": "http_error", "message": str(exc)}
+    finally:
+        # Shows which tool a slow turn was waiting on.
+        logger.info(
+            "agent.tool", method=method, path=path, ms=round((time.perf_counter() - started) * 1000)
+        )
 
     try:
         body: Any = response.json()

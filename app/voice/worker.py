@@ -30,8 +30,10 @@ from livekit.plugins import google, silero
 from app.core.config import settings
 from app.schemas.agent_config import VOICE_IDS, VOICE_LANGUAGES
 from app.services.agent_config import DEFAULT_GREETING, DEFAULT_LANGUAGE, DEFAULT_VOICE_ID
-from app.services.voice_preview import build_tts, set_tts_language
-from app.voice.agent import BrainAgent, BrainPlaceholderLLM
+from app.services.voice_preview import build_tts
+from app.telephony.caller_id import caller_phone_from_sip
+from app.voice.agent import AGENT_NAME, BrainAgent, BrainPlaceholderLLM
+from app.voice.debug_audio import record_caller_audio
 
 logger = structlog.get_logger(__name__)
 
@@ -49,21 +51,32 @@ class WorkerSettings:
     greeting: str = DEFAULT_GREETING
 
 
-# Callers mix Hindi and English; Google picks between the pair per utterance.
-ALTERNATE_LANGUAGES = {"en-IN": ["hi-IN"], "hi-IN": ["en-IN"]}
+# English only for now: no Hindi alternate. en-US kicks in while asking for confirmation
+# (handled by stt_languages below), where Google's en-IN model was dropping a lone "Yes".
+ALTERNATE_LANGUAGES: dict[str, list[str]] = {"en-IN": [], "hi-IN": []}
 # Google's phrase boost: 0-20, higher biases harder towards the phrase.
 STT_HINT_BOOST = 10.0
 # Words every call needs; tests heard "yes" as "yas" and "proceed" as "procedure".
 CONVERSATION_HINTS = ("yes", "proceed", "confirm", "I want to book", "book a turf")
 
 
-def build_stt(language: str = DEFAULT_LANGUAGE, hints: Sequence[str] = ()) -> google.STT:
-    """Google Cloud STT via ADC (GOOGLE_APPLICATION_CREDENTIALS) or explicit file."""
+def stt_languages(language: str, *, confirming: bool = False) -> list[str]:
+    """Languages Google listens for; while confirming, US English replaces en-IN.
+
+    Measured on a real call: with en-IN in the list Google drops a lone "Yes" (0.4 s) and hears
+    "yes we can book" as "Vigyan book". US English hears both. Hindi stays available. en-IN is
+    still better for names and dates, so it is only swapped while the caller is asked to confirm.
+    """
     languages = [language]
     if settings.google_stt_mixed_language:
         languages += ALTERNATE_LANGUAGES.get(language, [])
+    return ["en-US" if confirming and lg == "en-IN" else lg for lg in languages]
+
+
+def build_stt(language: str = DEFAULT_LANGUAGE, hints: Sequence[str] = ()) -> google.STT:
+    """Google Cloud STT via ADC (GOOGLE_APPLICATION_CREDENTIALS) or explicit file."""
     return google.STT(
-        languages=languages,
+        languages=stt_languages(language),
         keywords=[(hint, STT_HINT_BOOST) for hint in hints] if hints else NOT_GIVEN,
         credentials_file=settings.google_application_credentials or NOT_GIVEN,
     )
@@ -94,11 +107,15 @@ async def fetch_stt_hints() -> list[str]:
     return hints
 
 
-def caller_language(detected: str | None, admin_language: str) -> str | None:
-    """Map the language Google heard to one of the admin-selectable voice languages."""
+def caller_language(detected: str | None, admin_language: str, transcript: str) -> str | None:
+    """Map the language Google heard to one of the admin-selectable voice languages.
+
+    Google sometimes labels an English utterance as hi-IN (even writing the words in Devanagari-
+    looking tokens), so we only trust a Hindi label when the transcript itself has Hindi letters.
+    """
     primary = (detected or "").split("-")[0].lower()
     if primary == "hi":
-        return "hi-IN"
+        return "hi-IN" if any("\u0900" <= ch <= "\u097f" for ch in transcript) else None
     if primary == "en":
         return admin_language if admin_language.startswith("en") else "en-IN"
     return None
@@ -130,16 +147,27 @@ async def fetch_agent_settings() -> WorkerSettings:
     )
 
 
-@server.rtc_session(agent_name="turf-echo")
+@server.rtc_session(agent_name=AGENT_NAME)
 async def entrypoint(ctx: JobContext) -> None:
     """Full voice ring: hear, reply with Gemini, speak in a Gemini voice."""
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
-    await ctx.wait_for_participant()
+    participant = await ctx.wait_for_participant()
+    # A phone call says who is ringing; with it the agent never asks for the number.
+    caller_phone = caller_phone_from_sip(participant.attributes, settings.exotel_virtual_number)
+    logger.info("voice.caller.id", room=ctx.room.name, known=bool(caller_phone))
+    if settings.voice_debug_audio_dir:
+        record_caller_audio(ctx.room, settings.voice_debug_audio_dir)
 
     cfg, hints = await asyncio.gather(fetch_agent_settings(), fetch_stt_hints())
     tts = build_tts(cfg.voice_id, cfg.language)
+    stt = build_stt(cfg.language, [*hints, *CONVERSATION_HINTS])
+
+    def _listen_for_yes(confirming: bool) -> None:
+        logger.info("voice.stt.languages", room=ctx.room.name, confirming=confirming)
+        stt.update_options(languages=stt_languages(cfg.language, confirming=confirming))
+
     session: AgentSession[None] = AgentSession(
-        stt=build_stt(cfg.language, [*hints, *CONVERSATION_HINTS]),
+        stt=stt,
         llm=BrainPlaceholderLLM(),
         tts=tts,
         vad=silero.VAD.load(),
@@ -148,7 +176,11 @@ async def entrypoint(ctx: JobContext) -> None:
         transcription_timeout=3.0,
     )
     # Include the agent's per-call identity so a reconnect never inherits hangup=True.
-    brain = BrainAgent(thread_id=f"{ctx.room.name}:{ctx.room.local_participant.identity}")
+    brain = BrainAgent(
+        thread_id=f"{ctx.room.name}:{ctx.room.local_participant.identity}",
+        caller_phone=caller_phone,
+        on_confirming=_listen_for_yes,
+    )
     # Start in the admin's language; follow the caller if they switch.
     brain.language = cfg.language
 
@@ -165,11 +197,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 transcript=ev.transcript,
                 language=ev.language,
             )
-            language = caller_language(ev.language, cfg.language)
-            if language and language != brain.language:
-                logger.info("voice.language.switch", room=ctx.room.name, language=language)
-                brain.language = language
-                set_tts_language(tts, cfg.voice_id, language)
+            # English only for now: the agent stays on the admin's language for the whole call.
         else:
             logger.debug("voice.stt.interim", room=ctx.room.name, transcript=ev.transcript)
 

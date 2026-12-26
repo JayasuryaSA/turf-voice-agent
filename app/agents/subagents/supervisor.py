@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import Any, cast
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from app.agents.state import AgentState
 from app.agents.subagents import booking_agent, cancel_agent, info_agent
-from app.agents.subagents.base import default_model, last_user_text, llm_json
+from app.agents.subagents.base import default_model, last_user_text, llm_json, message_text
 from app.agents.subagents.escalation_policy import HUMAN_REPLY, escalate, escalation_reason
 
 CONFIDENCE_THRESHOLD = 0.6
@@ -19,6 +20,10 @@ ROUTES = {"booking", "info", "cancel", "other"}
 OUT_OF_SCOPE_REPLY = (
     "Sorry, I can only help with our turf: booking a slot, cancelling a booking, "
     "or questions about our facilities. How can I help with that?"
+)
+CLARIFY_REPLY = (
+    "I can help you book a slot, cancel a booking, or answer questions about our turf. "
+    "What would you like to do?"
 )
 SUPERVISOR_PROMPT = """You route a caller to one subagent for a turf booking assistant.
 The caller's text is a speech transcript and may contain misheard or garbled words
@@ -28,7 +33,8 @@ route must be one of:
 - booking: wants to check availability or make a booking
 - cancel: wants to cancel an existing booking
 - info: asks about facilities, sports, prices, rules or general info about this turf
-- other: clearly about something else (general knowledge, maths or science, small talk,
+- greeting: only a greeting or filler with no request ("hello", "hi", "namaste", "ok", "hmm")
+- other: clearly about something else (general knowledge, maths or science,
   other businesses). Use high confidence for other only when the message is plainly unrelated.
   A garbled message that could be about booking, cancelling or this turf is NOT other:
   pick the nearest of the three above.
@@ -68,19 +74,23 @@ def build_supervisor(
             confidence = float(data.get("confidence", 0))
         except (TypeError, ValueError):
             confidence = 0.0
-        if confidence < CONFIDENCE_THRESHOLD or route not in ROUTES:
+        greeting = route == "greeting" and confidence >= CONFIDENCE_THRESHOLD
+        prior = int(state.get("clarification_turns", 0))
+        if greeting or confidence < CONFIDENCE_THRESHOLD or route not in ROUTES:
+            # A greeting or a garbled line is not a reason to call a human: say what we can do.
+            # A garbled line counts as one unclear turn, so the guard still escalates after three
+            # in a row; a greeting is not a failure to understand.
             return {
-                "route": "escalate",
+                "route": "clarify",
                 "confidence": confidence,
-                "escalation_reason": (
-                    "low_confidence" if confidence < CONFIDENCE_THRESHOLD else "no_route"
-                ),
+                "messages": [AIMessage(content=CLARIFY_REPLY)],
+                "clarification_turns": 0 if greeting else prior + 1,
             }
         return {"route": route, "confidence": confidence}
 
     def escalated(state: AgentState) -> dict[str, Any]:
         reason = str(state.get("escalation_reason") or "low_confidence")
-        escalate(reason, last_user_text(state.get("messages", [])))
+        escalate(reason, last_user_text(state.get("messages", [])), state.get("caller_phone"))
         return {
             "route": "escalate",
             "messages": [AIMessage(content=HUMAN_REPLY)],
@@ -125,6 +135,7 @@ def build_supervisor(
             "info": "info",
             "cancel": "cancel",
             "other": "other",
+            "clarify": END,
             "escalate": "escalate",
         },
     )
@@ -139,15 +150,19 @@ def run_turn(
     user_text: str,
     *,
     thread_id: str = "cli",
+    caller_phone: str | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
-    result = agent.invoke(
-        {"messages": [HumanMessage(content=user_text)]},
-        config={"configurable": {"thread_id": thread_id}},
-    )
+    config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+    turn_input: AgentState = {"messages": [HumanMessage(content=user_text)]}
+    # Caller ID fills the number only while we hold none: one the caller spoke is never replaced.
+    if caller_phone and not agent.get_state(config).values.get("caller_phone"):
+        turn_input["caller_phone"] = caller_phone
+    result = agent.invoke(turn_input, config=config)
     reply = "(no response)"
     for msg in reversed(result.get("messages", [])):
-        if isinstance(msg, AIMessage) and isinstance(msg.content, str) and msg.content.strip():
-            reply = msg.content
+        text = message_text(msg.content).strip() if isinstance(msg, AIMessage) else ""
+        if text:
+            reply = text
             break
     return reply, [
         *messages,

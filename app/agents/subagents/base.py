@@ -51,13 +51,16 @@ def _used_tools_this_turn(messages: list[AnyMessage]) -> bool:
     return False
 
 
+def message_text(content: Any) -> str:  # noqa: ANN401
+    """A model's text, whether it came back as a plain string or as a list of text blocks."""
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return content if isinstance(content, str) else ""
+
+
 def llm_json(model: Any, system: str, messages: list[AnyMessage]) -> dict[str, Any]:  # noqa: ANN401
     response = model.invoke([SystemMessage(content=system), *messages])
-    content = response.content
-    text = content if isinstance(content, str) else ""
-    if isinstance(content, list):
-        text = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-    text = text.strip()
+    text = message_text(response.content).strip()
     if text.startswith("```"):
         text = text.strip("`")
         if text.startswith("json"):
@@ -128,7 +131,7 @@ def build_subagent(
 
     def escalated(state: AgentState) -> dict[str, Any]:
         reason = str(state.get("escalation_reason") or "tool_execution_error")
-        escalate(reason, last_user_text(state.get("messages", [])))
+        escalate(reason, last_user_text(state.get("messages", [])), state.get("caller_phone"))
         return {
             "messages": [AIMessage(content=HUMAN_REPLY)],
             "done": True,

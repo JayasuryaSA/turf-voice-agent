@@ -3,11 +3,15 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
 
+from app.core.config import settings
 from app.core.db import SessionLocal, engine
 from app.db.models import (
     Booking,
@@ -72,9 +76,11 @@ async def cleanup(*, facility_id: int, sport_id: int, link_id: int) -> None:
 
 
 async def mark_booking_confirmed_with_payment(booking_id: str) -> None:
-    await engine.dispose()
+    # Runs while the app is up, in a second event loop. Disposing the app's own pool from here
+    # strands its connections, and the app's loop then sometimes hangs when the client exits.
+    own = create_async_engine(settings.app_database_url.get_secret_value(), poolclass=NullPool)
     try:
-        async with SessionLocal() as session:
+        async with AsyncSession(own) as session:
             async with session.begin():
                 booking = await session.get(Booking, booking_id)
                 assert booking is not None
@@ -90,7 +96,19 @@ async def mark_booking_confirmed_with_payment(booking_id: str) -> None:
                     )
                 )
     finally:
-        await engine.dispose()
+        await own.dispose()
+
+
+async def delete_escalation(escalation_id: str) -> None:
+    """Remove the row the escalation test created; it would otherwise pile up in the dev DB."""
+    own = create_async_engine(settings.app_database_url.get_secret_value(), poolclass=NullPool)
+    try:
+        async with AsyncSession(own) as session, session.begin():
+            await session.execute(
+                delete(EscalationRequest).where(EscalationRequest.id == UUID(escalation_id))
+            )
+    finally:
+        await own.dispose()
 
 
 async def mark_escalation_open(escalation_id: str) -> None:
@@ -266,7 +284,9 @@ def test_refund_approve_and_deny_callbacks(monkeypatch: Any) -> None:
             asyncio.run(cleanup(facility_id=facility_id, sport_id=sport_id, link_id=link_id))
 
 
-def test_escalation_callback_updates_status(monkeypatch: Any) -> None:
+def test_escalation_callback_updates_status(
+    monkeypatch: Any, request: pytest.FixtureRequest
+) -> None:
     import app.services.telegram as telegram_service
 
     fake_bot = FakeBot("test")
@@ -286,6 +306,8 @@ def test_escalation_callback_updates_status(monkeypatch: Any) -> None:
         )
         assert created.status_code == 201, created.text
         escalation_id = created.json()["id"]
+        # Runs at teardown, after the client has shut down, even if an assertion below fails.
+        request.addfinalizer(lambda: asyncio.run(delete_escalation(escalation_id)))
 
         cb = client.post(
             "/webhooks/telegram",
@@ -298,6 +320,9 @@ def test_escalation_callback_updates_status(monkeypatch: Any) -> None:
         listed = client.get("/admin/escalations?status=resolved", headers=auth)
         assert listed.status_code == 200
         assert any(e["id"] == escalation_id for e in listed.json())
+        # The Telegram send runs after the reply; its message id must still reach the row.
+        row = next(e for e in listed.json() if e["id"] == escalation_id)
+        assert row["telegram_message_id"] is not None
 
         # Replay: idempotent.
         replay = client.post(
